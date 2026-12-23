@@ -9,8 +9,8 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, WAIT_OBJECT_0,
 };
@@ -39,6 +39,9 @@ const WAIT_FLAG: &str = "--wait-for-pid=";
 /// The old copy only has to stop its operations and close its window.
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// WebView2 outlives the window by a moment.
+const WEBVIEW_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Start an elevated copy of `exe` that waits for this process to end.
 ///
 /// Blocks until the user answers the consent prompt. `Ok(false)` means they
@@ -57,7 +60,13 @@ pub fn launch_elevated(exe: &Path) -> io::Result<bool> {
 pub fn wait_for_previous_instance() {
     if let Some(pid) = pid_to_wait_for(std::env::args()) {
         if wait_for_exit(pid, HANDOVER_TIMEOUT) {
-            tracing::info!(pid, "previous instance is gone; starting elevated");
+            let released =
+                webview_lock().is_none_or(|lock| wait_until_gone(&lock, WEBVIEW_TIMEOUT));
+            tracing::info!(
+                pid,
+                released,
+                "previous instance is gone; starting elevated"
+            );
         } else {
             tracing::warn!(pid, "previous instance is still running");
         }
@@ -138,6 +147,27 @@ fn pid_to_wait_for(args: impl IntoIterator<Item = String>) -> Option<u32> {
         .find_map(|arg| arg.strip_prefix(WAIT_FLAG)?.parse().ok())
 }
 
+/// The file WebView2 keeps in its data folder while something is using it.
+///
+/// Opening the folder while the previous browser process is still shutting down
+/// works, but the window took from 2 to over 20 seconds to show up, against half
+/// a second once this file is gone.
+fn webview_lock() -> Option<PathBuf> {
+    let data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(data.join(IDENTIFIER).join("EBWebView").join("lockfile"))
+}
+
+fn wait_until_gone(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while path.exists() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 /// True once the process has ended (or had already).
 fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
@@ -200,7 +230,6 @@ fn wide(s: &OsStr) -> Vec<u16> {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
-    use std::time::Instant;
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -260,6 +289,23 @@ mod tests {
         let _ = child.wait();
         drop(child);
         assert!(wait_for_exit(pid, Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn waits_for_a_file_to_disappear() {
+        let path = std::env::temp_dir().join(format!("wingman-lock-{}", std::process::id()));
+        assert!(wait_until_gone(&path, Duration::ZERO), "it never existed");
+
+        std::fs::write(&path, "").unwrap();
+        assert!(!wait_until_gone(&path, Duration::from_millis(120)));
+
+        let other = path.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::remove_file(other).unwrap();
+        });
+        assert!(wait_until_gone(&path, Duration::from_secs(10)));
+        remover.join().unwrap();
     }
 
     /// Everything but the consent prompt: same call, ordinary verb. Checks that

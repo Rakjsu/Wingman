@@ -83,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cancel that Windows refused was reported as done
 - A second copy could open while an elevated one was running
 - An import that failed partway did not reload the lists
+- **An error could appear on startup**, with the installed list left empty: when winget had to refresh its package index, the two lists were requested at once and one of them failed. They now take turns, and a query that meets an index refresh is retried
 - winget queries that timed out kept running next to their own retry
 - Every visible row was redrawn on each progress tick
 - The release job never ran, because the workflow did not start on tags

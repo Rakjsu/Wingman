@@ -142,6 +142,12 @@ as `0x8A150102`. The frontend's `useOperationQueue` therefore serialises
 everything the user starts; the backend's `run_capture_retrying` adds backoff for
 reads that fail because something _outside_ Wingman is in the way.
 
+Reads have a conflict of their own. When winget's package index is more than 15
+minutes old, the next query downloads and installs a new one, which can take half
+a minute. A query running at that moment may see the index replaced underneath it
+and fail with `0x80071130`. The two list commands therefore take turns, and that
+failure is retried.
+
 ### Update all
 
 "Update all" queues one `winget upgrade --id …` per package. `upgrade --all`
@@ -159,6 +165,10 @@ flags them. They stay in the list, but "Update all" leaves them alone.
 copy receives `--wait-for-pid=<old pid>` and waits for that process to end before
 doing anything else. Without the wait, the single-instance plugin would see the
 old copy, focus it and quit — right before the old copy exits too.
+
+The new copy also waits for WebView2 to let go of its data folder. The browser
+process ends a moment after the window, and starting before that delayed the new
+window by anything from 2 to more than 20 seconds.
 
 The opposite case needs help as well. A normal launch cannot open the mutex of an
 elevated copy, and the plugin reads that refusal as "nobody is running".

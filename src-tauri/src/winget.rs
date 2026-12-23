@@ -801,7 +801,16 @@ pub async fn search(query: &str, source: Option<&str>) -> Result<Vec<Package>, W
     }
 }
 
+/// Lets the two list queries run one after the other.
+///
+/// The first query after a while makes winget download and install a new package
+/// index, which can take half a minute. A second one started meanwhile cannot
+/// update it as well and may fail when the index changes under it. The app asks
+/// for both lists at startup and again after every batch of operations.
+static LISTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn list_installed() -> Result<Vec<Package>, WingetError> {
+    let _turn = LISTING.lock().await;
     let out = run_capture_retrying(
         &[
             "list",
@@ -815,6 +824,7 @@ pub async fn list_installed() -> Result<Vec<Package>, WingetError> {
 }
 
 pub async fn list_upgradable() -> Result<Vec<Package>, WingetError> {
+    let _turn = LISTING.lock().await;
     let out = run_capture_retrying(
         &[
             "upgrade",
