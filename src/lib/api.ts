@@ -10,6 +10,9 @@ import type {
 /**
  * The single bridge to Rust. Everything the UI can ask winget to do goes
  * through one of these calls — there is no shell access from the frontend.
+ *
+ * For install, uninstall, upgrade and import, a rejected promise means the
+ * operation never started. How a started one ended arrives as `winget-done`.
  */
 export const api = {
   checkWinget: () => invoke<StartupInfo>("check_winget"),
@@ -22,7 +25,6 @@ export const api = {
     invoke<void>("install", { id, version: version ?? null }),
   uninstall: (id: string) => invoke<void>("uninstall", { id }),
   upgrade: (id: string) => invoke<void>("upgrade", { id }),
-  upgradeAll: () => invoke<void>("upgrade_all"),
   cancel: (id: string) => invoke<boolean>("cancel", { id }),
   exportList: (path: string) => invoke<void>("export_list", { path }),
   importList: (path: string) => invoke<void>("import_list", { path }),

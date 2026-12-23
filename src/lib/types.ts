@@ -4,8 +4,9 @@ export interface Package {
   version: string;
   available: string | null;
   source: string | null;
-  matchedOn?: string | null;
   matched_on?: string | null;
+  /** winget only updates these when named, so "Update all" leaves them out. */
+  requires_explicit_upgrade?: boolean;
 }
 
 export interface PackageDetails {
@@ -33,41 +34,40 @@ export type WingetError =
   | { kind: "Cancelled" }
   | { kind: "Timeout"; detail: number }
   | { kind: "InvalidId"; detail: string }
+  | { kind: "InvalidQuery"; detail: string }
   | { kind: "CommandFailed"; detail: { code: number; message: string } }
   | { kind: "Io"; detail: string };
 
-export type WingetAction = "install" | "uninstall" | "upgrade" | "upgrade-all" | "import";
+export type OperationAction = "install" | "uninstall" | "upgrade" | "import";
+/** "upgrade-all" is no longer run, but older history entries still carry it. */
+export type HistoryAction = OperationAction | "upgrade-all";
 
 export interface ProgressEvent {
   id: string;
-  action: WingetAction;
+  action: OperationAction;
   line: string;
   percent: number | null;
-  isStderr?: boolean;
-  is_stderr?: boolean;
+  is_stderr: boolean;
 }
 
 export interface DoneEvent {
   id: string;
-  action: WingetAction;
+  action: OperationAction;
   ok: boolean;
   error: WingetError | null;
 }
 
 export interface StartupInfo {
-  wingetVersion?: string | null;
-  winget_version?: string | null;
+  winget_version: string | null;
   error: WingetError | null;
   backend: string;
-  appVersion?: string;
-  app_version?: string;
-  logDir?: string;
-  log_dir?: string;
+  app_version: string;
+  log_dir: string;
 }
 
 export interface HistoryEntry {
   id: string;
-  action: WingetAction;
+  action: HistoryAction;
   ok: boolean;
   at: number;
   errorKind?: string;

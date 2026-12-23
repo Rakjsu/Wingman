@@ -2,17 +2,46 @@ use serde::Serialize;
 use thiserror::Error;
 
 /// Exit codes emitted by winget that we can act on.
-/// Reference: APPINSTALLER_CLI_ERROR_* in the winget source.
+///
+/// Never add one from memory: `winget error <code>` prints the symbol winget
+/// itself assigns to a code, and the `exit_codes_match_winget` integration test
+/// checks every entry of `SYMBOLS` against it.
 pub mod exit_code {
-    pub const NO_APPLICABLE_INSTALLER: i32 = 0x8A15002Bu32 as i32;
+    pub const DOWNLOAD_FAILED: i32 = 0x8A150008u32 as i32;
+    pub const SOURCE_DATA_MISSING: i32 = 0x8A15000Fu32 as i32;
+    pub const NO_APPLICABLE_INSTALLER: i32 = 0x8A150010u32 as i32;
+    pub const INSTALLER_HASH_MISMATCH: i32 = 0x8A150011u32 as i32;
     pub const NO_PACKAGES_FOUND: i32 = 0x8A150014u32 as i32;
     pub const ADMIN_REQUIRED: i32 = 0x8A150019u32 as i32;
-    pub const SOURCE_IN_USE: i32 = 0x8A150049u32 as i32;
-    pub const INSTALL_ALREADY_RUNNING: i32 = 0x8A150034u32 as i32;
-    pub const DOWNLOAD_FAILED: i32 = 0x8A150044u32 as i32;
-    pub const INSTALLER_HASH_MISMATCH: i32 = 0x8A150011u32 as i32;
-    pub const UPDATE_NOT_APPLICABLE: i32 = 0x8A150039u32 as i32;
-    pub const CANCELLED: i32 = 0x8A150023u32 as i32;
+    pub const UPDATE_NOT_APPLICABLE: i32 = 0x8A15002Bu32 as i32;
+    pub const SOURCE_OPEN_FAILED: i32 = 0x8A150045u32 as i32;
+    pub const FAILED_TO_OPEN_ALL_SOURCES: i32 = 0x8A15004Bu32 as i32;
+    pub const UPGRADE_VERSION_NOT_NEWER: i32 = 0x8A15004Fu32 as i32;
+    pub const INSTALL_IN_PROGRESS: i32 = 0x8A150102u32 as i32;
+    pub const NO_NETWORK: i32 = 0x8A150107u32 as i32;
+    pub const CANCELLED_BY_USER: i32 = 0x8A15010Cu32 as i32;
+
+    /// A Windows code, not one of winget's: "Fast Cache data not found". It is how
+    /// a query ends when another one replaces the package index underneath it.
+    pub const INDEX_REPLACED: i32 = 0x80071130u32 as i32;
+
+    /// winget's own name for each code, without the `APPINSTALLER_CLI_ERROR_`
+    /// prefix.
+    pub const SYMBOLS: &[(i32, &str)] = &[
+        (DOWNLOAD_FAILED, "DOWNLOAD_FAILED"),
+        (SOURCE_DATA_MISSING, "SOURCE_DATA_MISSING"),
+        (NO_APPLICABLE_INSTALLER, "NO_APPLICABLE_INSTALLER"),
+        (INSTALLER_HASH_MISMATCH, "INSTALLER_HASH_MISMATCH"),
+        (NO_PACKAGES_FOUND, "NO_APPLICATIONS_FOUND"),
+        (ADMIN_REQUIRED, "COMMAND_REQUIRES_ADMIN"),
+        (UPDATE_NOT_APPLICABLE, "UPDATE_NOT_APPLICABLE"),
+        (SOURCE_OPEN_FAILED, "SOURCE_OPEN_FAILED"),
+        (FAILED_TO_OPEN_ALL_SOURCES, "FAILED_TO_OPEN_ALL_SOURCES"),
+        (UPGRADE_VERSION_NOT_NEWER, "UPGRADE_VERSION_NOT_NEWER"),
+        (INSTALL_IN_PROGRESS, "INSTALL_INSTALL_IN_PROGRESS"),
+        (NO_NETWORK, "INSTALL_NO_NETWORK"),
+        (CANCELLED_BY_USER, "INSTALL_CANCELLED_BY_USER"),
+    ];
 }
 
 /// Actionable error surface. Each variant maps to a distinct UI affordance,
@@ -84,14 +113,16 @@ impl WingetError {
         match code {
             Some(exit_code::ADMIN_REQUIRED) => WingetError::NeedsElevation,
             Some(exit_code::NO_PACKAGES_FOUND) => WingetError::NotFound,
-            Some(exit_code::SOURCE_IN_USE) | Some(exit_code::INSTALL_ALREADY_RUNNING) => {
-                WingetError::SourceBusy
+            Some(exit_code::INSTALL_IN_PROGRESS) => WingetError::SourceBusy,
+            Some(exit_code::DOWNLOAD_FAILED) | Some(exit_code::NO_NETWORK) => {
+                WingetError::Network(stderr.trim().to_string())
             }
-            Some(exit_code::DOWNLOAD_FAILED) => WingetError::Network(stderr.trim().to_string()),
             Some(exit_code::INSTALLER_HASH_MISMATCH) => WingetError::HashMismatch,
             Some(exit_code::NO_APPLICABLE_INSTALLER) => WingetError::NoApplicableInstaller,
-            Some(exit_code::UPDATE_NOT_APPLICABLE) => WingetError::NoUpdateAvailable,
-            Some(exit_code::CANCELLED) => WingetError::Cancelled,
+            Some(exit_code::UPDATE_NOT_APPLICABLE) | Some(exit_code::UPGRADE_VERSION_NOT_NEWER) => {
+                WingetError::NoUpdateAvailable
+            }
+            Some(exit_code::CANCELLED_BY_USER) => WingetError::Cancelled,
             other => {
                 // Exit codes are not always populated (or are generic), so fall
                 // back to sniffing the message for the cases users hit most.
@@ -122,10 +153,19 @@ impl WingetError {
 
     /// Whether retrying the same command has a realistic chance of succeeding.
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self,
-            WingetError::SourceBusy | WingetError::Network(_) | WingetError::Timeout(_)
-        )
+        match self {
+            WingetError::SourceBusy | WingetError::Network(_) | WingetError::Timeout(_) => true,
+            // The package index could not be read just now. winget replaces it
+            // every few minutes, and a query that crosses that moment fails.
+            WingetError::CommandFailed { code, .. } => matches!(
+                *code,
+                exit_code::INDEX_REPLACED
+                    | exit_code::SOURCE_DATA_MISSING
+                    | exit_code::SOURCE_OPEN_FAILED
+                    | exit_code::FAILED_TO_OPEN_ALL_SOURCES
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -141,6 +181,36 @@ mod tests {
         ));
     }
 
+    /// Written with literal codes on purpose: going through the constants would
+    /// pass even if a constant held the wrong number.
+    #[test]
+    fn maps_literal_exit_codes() {
+        let kind = |code: u32| WingetError::from_exit(Some(code as i32), "");
+        assert!(matches!(kind(0x8A150008), WingetError::Network(_)));
+        assert!(matches!(
+            kind(0x8A150010),
+            WingetError::NoApplicableInstaller
+        ));
+        assert!(matches!(kind(0x8A150011), WingetError::HashMismatch));
+        assert!(matches!(kind(0x8A150014), WingetError::NotFound));
+        assert!(matches!(kind(0x8A150019), WingetError::NeedsElevation));
+        assert!(matches!(kind(0x8A15002B), WingetError::NoUpdateAvailable));
+        assert!(matches!(kind(0x8A15004F), WingetError::NoUpdateAvailable));
+        assert!(matches!(kind(0x8A150102), WingetError::SourceBusy));
+        assert!(matches!(kind(0x8A150107), WingetError::Network(_)));
+        assert!(matches!(kind(0x8A15010C), WingetError::Cancelled));
+    }
+
+    /// 0x8A150049 is "MSI install failed". It used to be read as "winget is
+    /// busy", which told people to wait for something that would never finish.
+    #[test]
+    fn a_failed_msi_is_not_reported_as_busy() {
+        assert!(matches!(
+            WingetError::from_exit(Some(0x8A150049u32 as i32), ""),
+            WingetError::CommandFailed { .. }
+        ));
+    }
+
     #[test]
     fn sniffs_admin_from_stderr_without_exit_code() {
         assert!(matches!(
@@ -153,6 +223,22 @@ mod tests {
     fn source_busy_is_retryable() {
         assert!(WingetError::SourceBusy.is_retryable());
         assert!(!WingetError::NeedsElevation.is_retryable());
+    }
+
+    /// Text and code as winget 1.30 gave them when two queries met while the
+    /// package index was being replaced.
+    #[test]
+    fn a_query_that_met_an_index_update_is_retried() {
+        let error = WingetError::from_exit(
+            Some(0x80071130u32 as i32),
+            "Failed in attempting to update the source: winget\n\
+             An unexpected error occurred while executing the command:\n\
+             0x80071130 : Fast Cache data not found.",
+        );
+        assert!(error.is_retryable(), "{error:?}");
+        assert!(WingetError::from_exit(Some(0x8A150045u32 as i32), "").is_retryable());
+        // An installer that failed will fail again.
+        assert!(!WingetError::from_exit(Some(0x8A150049u32 as i32), "").is_retryable());
     }
 
     #[test]

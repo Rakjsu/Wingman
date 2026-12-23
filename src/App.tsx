@@ -27,11 +27,11 @@ import { Toasts } from "./components/Toasts";
 import { FEATURED, findFeatured } from "./data/featured";
 import { useDebounced } from "./hooks/useDebounced";
 import { useLocalStorage, useStringSet } from "./hooks/useLocalStorage";
-import { useOperationQueue } from "./hooks/useOperationQueue";
+import { useOperationQueue, type QueuedOperation } from "./hooks/useOperationQueue";
 import { useTheme } from "./hooks/useTheme";
 import { useToasts } from "./hooks/useToasts";
 import { useWingetEvents } from "./hooks/useWingetEvents";
-import { compareStrings, currentLang, setLang, t, type Lang } from "./i18n";
+import { compareStrings, currentLang, setLang, t, type Lang, type TKey } from "./i18n";
 import { api } from "./lib/api";
 import {
   errorMessage,
@@ -42,6 +42,7 @@ import {
 import type {
   DoneEvent,
   HistoryEntry,
+  OperationAction,
   Package,
   ProgressEvent,
   SortKey,
@@ -61,10 +62,16 @@ const HistoryList = lazy(() =>
 
 type LoadState = "idle" | "loading" | "error";
 interface BusyEntry {
-  action: RowAction | "upgrade-all" | "import";
   percent: number | null;
   name: string;
 }
+
+const DONE_TOAST = {
+  install: "toast.installed",
+  uninstall: "toast.uninstalled",
+  upgrade: "toast.upgraded",
+  import: "toast.imported",
+} as const satisfies Record<OperationAction, TKey>;
 
 const MAX_LOG_LINES = 800;
 const UPDATE_POLL_MS = 6 * 60 * 60 * 1000;
@@ -86,6 +93,9 @@ export default function App() {
   const [searchState, setSearchState] = useState<LoadState>("idle");
 
   const [installed, setInstalled] = useState<Package[]>([]);
+  // Installed since that list was last read. Kept apart because all that is known
+  // is the catalogue name, and removing an app needs the name Windows has.
+  const [justInstalled, setJustInstalled] = useState<Set<string>>(new Set());
   const [installedState, setInstalledState] = useState<LoadState>("loading");
   const [installedFilter, setInstalledFilter] = useState("");
   const [sortKey, setSortKey] = useLocalStorage<SortKey>("wingman.sort", "name");
@@ -114,7 +124,11 @@ export default function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const logId = useRef(0);
   const lastUpdateCount = useRef(0);
+  // A background update check was put off and still owes its notification.
+  const notifyDue = useRef(false);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // An operation changed what is installed and the lists do not show it yet.
+  const refreshDue = useRef(false);
   // Package ids whose uninstall should be followed by a leftover scan.
   const deepCleanIntents = useRef(new Set<string>());
 
@@ -124,6 +138,7 @@ export default function App() {
     setInstalledState("loading");
     try {
       setInstalled(await api.listInstalled());
+      setJustInstalled(new Set());
       setInstalledState("idle");
     } catch (e) {
       setError(toWingetError(e));
@@ -146,16 +161,6 @@ export default function App() {
     }
   }, []);
 
-  /** Coalesce the refreshes that follow a burst of queued operations. */
-  const scheduleRefresh = useCallback(() => {
-    if (refreshTimer.current) clearTimeout(refreshTimer.current);
-    refreshTimer.current = setTimeout(() => {
-      refreshTimer.current = null;
-      void loadInstalled();
-      void loadUpgradable();
-    }, 800);
-  }, [loadInstalled, loadUpgradable]);
-
   useEffect(
     () => () => {
       if (refreshTimer.current) clearTimeout(refreshTimer.current);
@@ -170,7 +175,13 @@ export default function App() {
       setStartup(info);
       if (!info.error) void loadInstalled();
     } catch (e) {
-      setStartup({ error: toWingetError(e), backend: "Cli", winget_version: null });
+      setStartup({
+        error: toWingetError(e),
+        backend: "Cli",
+        winget_version: null,
+        app_version: "",
+        log_dir: "",
+      });
     } finally {
       setStartupChecking(false);
     }
@@ -189,18 +200,59 @@ export default function App() {
 
   // -- operation queue ------------------------------------------------------
 
-  const queue = useOperationQueue(
+  const {
+    enqueue,
+    complete,
+    remove: unqueue,
+    clear: clearQueue,
+    isIdle,
+    pending,
+  } = useOperationQueue(
     useCallback((op) => {
-      setBusy((prev) => ({
-        ...prev,
-        [op.id]: {
-          action: (op.label as BusyEntry["action"]) ?? "install",
-          percent: null,
-          name: op.id,
-        },
-      }));
+      setBusy((prev) => ({ ...prev, [op.id]: { percent: null, name: op.name } }));
     }, []),
   );
+
+  const notifyIfNeeded = useCallback(async (count: number) => {
+    if (count === 0 || count === lastUpdateCount.current) return;
+    lastUpdateCount.current = count;
+    try {
+      const { isPermissionGranted, requestPermission, sendNotification } =
+        await import("@tauri-apps/plugin-notification");
+      let granted = await isPermissionGranted();
+      if (!granted) granted = (await requestPermission()) === "granted";
+      if (granted) {
+        sendNotification({
+          title: t("app.title"),
+          body: t("toast.updatesAvailable", { n: count }),
+        });
+      }
+    } catch (e) {
+      console.warn("wingman: notification unavailable", e);
+    }
+  }, []);
+
+  /**
+   * Reload both lists once the queue has emptied. Reloading in between would
+   * swap the list for a skeleton, hiding the progress and the cancel buttons of
+   * whatever is still running.
+   */
+  const refreshWhenIdle = useCallback(() => {
+    if (!refreshDue.current || !isIdle()) return;
+    if (refreshTimer.current) clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => {
+      refreshTimer.current = null;
+      // Something else started meanwhile; its completion will bring us back.
+      if (!isIdle()) return;
+      refreshDue.current = false;
+      void loadInstalled();
+      const notify = notifyDue.current;
+      notifyDue.current = false;
+      void loadUpgradable().then((list) => {
+        if (notify) void notifyIfNeeded(list.length);
+      });
+    }, 800);
+  }, [isIdle, loadInstalled, loadUpgradable, notifyIfNeeded]);
 
   const finishBusy = useCallback(
     (id: string) => {
@@ -210,9 +262,10 @@ export default function App() {
         delete next[id];
         return next;
       });
-      queue.complete(id);
+      complete(id);
+      refreshWhenIdle();
     },
-    [queue],
+    [complete, refreshWhenIdle],
   );
 
   // -- events ---------------------------------------------------------------
@@ -226,8 +279,7 @@ export default function App() {
 
   const onProgress = useCallback(
     (event: ProgressEvent) => {
-      const isErr = event.isStderr ?? event.is_stderr ?? false;
-      if (event.line) appendLog(`[${event.action}] ${event.line}`, isErr);
+      if (event.line) appendLog(`[${event.action}] ${event.line}`, event.is_stderr);
       if (event.percent !== null && event.percent !== undefined) {
         setBusy((prev) => {
           const entry = prev[event.id];
@@ -242,6 +294,33 @@ export default function App() {
   const onDone = useCallback(
     (event: DoneEvent) => {
       const name = busy[event.id]?.name || findFeatured(event.id)?.name || event.id;
+      // An import that fails may still have installed most of its list.
+      if (event.ok || event.action === "import") refreshDue.current = true;
+      if (event.ok) {
+        // The full reload waits for the queue, so apply the outcome now:
+        // otherwise the package would keep offering what was just done to it.
+        const others = (prev: Package[]) => prev.filter((p) => p.id !== event.id);
+        if (event.action === "upgrade" || event.action === "uninstall") {
+          setUpgradable(others);
+        }
+        if (event.action === "uninstall") {
+          setInstalled(others);
+          setSelection((prev) => {
+            if (!prev.has(event.id)) return prev;
+            const next = new Set(prev);
+            next.delete(event.id);
+            return next;
+          });
+        }
+        if (event.action === "install" || event.action === "uninstall") {
+          setJustInstalled((prev) => {
+            const next = new Set(prev);
+            if (event.action === "install") next.add(event.id);
+            else next.delete(event.id);
+            return next;
+          });
+        }
+      }
       finishBusy(event.id);
 
       setHistory((prev) =>
@@ -258,17 +337,7 @@ export default function App() {
       );
 
       if (event.ok) {
-        const toastKey =
-          event.action === "install"
-            ? "toast.installed"
-            : event.action === "uninstall"
-              ? "toast.uninstalled"
-              : event.action === "upgrade"
-                ? "toast.upgraded"
-                : event.action === "import"
-                  ? "toast.imported"
-                  : "toast.upgradedAll";
-        push(t(toastKey, { name }), "success");
+        push(t(DONE_TOAST[event.action], { name }), "success");
         if (event.action === "import") push(t("import.skipped"), "info");
         if (event.action === "uninstall" && deepCleanIntents.current.has(event.id)) {
           deepCleanIntents.current.delete(event.id);
@@ -291,7 +360,6 @@ export default function App() {
             })
             .catch((e) => setError(toWingetError(e)));
         }
-        scheduleRefresh();
       } else if (event.error) {
         deepCleanIntents.current.delete(event.id);
         if (isCancellation(event.error)) {
@@ -303,7 +371,7 @@ export default function App() {
         }
       }
     },
-    [busy, finishBusy, push, setHistory, scheduleRefresh],
+    [busy, finishBusy, push, setHistory],
   );
 
   useWingetEvents(onProgress, onDone);
@@ -341,38 +409,25 @@ export default function App() {
   useEffect(() => {
     if (startup?.error) return;
 
-    const notifyIfNeeded = async (count: number) => {
-      if (count === 0 || count === lastUpdateCount.current) return;
-      lastUpdateCount.current = count;
-      try {
-        const { isPermissionGranted, requestPermission, sendNotification } =
-          await import("@tauri-apps/plugin-notification");
-        let granted = await isPermissionGranted();
-        if (!granted) granted = (await requestPermission()) === "granted";
-        if (granted) {
-          sendNotification({
-            title: t("app.title"),
-            body: t("toast.updatesAvailable", { n: count }),
-          });
-        }
-      } catch (e) {
-        console.warn("wingman: notification unavailable", e);
+    const check = () => {
+      if (!isIdle()) {
+        // Same reason as `refreshWhenIdle`, which picks this up later.
+        refreshDue.current = true;
+        notifyDue.current = true;
+        return;
       }
+      void loadUpgradable().then((list) => void notifyIfNeeded(list.length));
     };
 
     // Check once at startup rather than making the user wait a whole interval.
-    const first = setTimeout(() => {
-      void loadUpgradable().then((list) => void notifyIfNeeded(list.length));
-    }, 4000);
-    const timer = setInterval(() => {
-      void loadUpgradable().then((list) => void notifyIfNeeded(list.length));
-    }, UPDATE_POLL_MS);
+    const first = setTimeout(check, 4000);
+    const timer = setInterval(check, UPDATE_POLL_MS);
 
     return () => {
       clearTimeout(first);
       clearInterval(timer);
     };
-  }, [loadUpgradable, startup]);
+  }, [loadUpgradable, startup, isIdle, notifyIfNeeded]);
 
   // -- shortcuts ------------------------------------------------------------
 
@@ -409,9 +464,28 @@ export default function App() {
 
   // -- derived --------------------------------------------------------------
 
-  const installedIds = useMemo(() => new Set(installed.map((p) => p.id)), [installed]);
+  const installedIds = useMemo(
+    () => new Set([...installed.map((p) => p.id), ...justInstalled]),
+    [installed, justInstalled],
+  );
   const busyIds = useMemo(() => new Set(Object.keys(busy)), [busy]);
-  const queuedIds = useMemo(() => new Set(queue.pending), [queue.pending]);
+  const queuedIds = useMemo(() => new Set(pending), [pending]);
+
+  // What "Update all" would start right now.
+  const upgradeTargets = useMemo(
+    () =>
+      upgradable.filter(
+        (p) =>
+          !pins.set.has(p.id) &&
+          !p.requires_explicit_upgrade &&
+          !busyIds.has(p.id) &&
+          !queuedIds.has(p.id),
+      ),
+    [upgradable, pins.set, busyIds, queuedIds],
+  );
+  const upgradesUnderway = upgradable.some(
+    (p) => busyIds.has(p.id) || queuedIds.has(p.id),
+  );
 
   const visibleInstalled = useMemo(() => {
     const needle = installedFilter.trim().toLowerCase();
@@ -454,31 +528,34 @@ export default function App() {
 
   // -- actions --------------------------------------------------------------
 
+  const operation = useCallback(
+    (action: RowAction, pkg: Package, version?: string): QueuedOperation => ({
+      id: pkg.id,
+      action,
+      name: pkg.name || pkg.id,
+      run: () =>
+        (action === "install"
+          ? api.install(pkg.id, version)
+          : action === "uninstall"
+            ? api.uninstall(pkg.id)
+            : api.upgrade(pkg.id)
+        ).catch((e) => {
+          // It never started, so no `winget-done` will come to report this.
+          setError(toWingetError(e));
+          finishBusy(pkg.id);
+        }),
+    }),
+    [finishBusy],
+  );
+
   const enqueueAction = useCallback(
     (action: RowAction, pkg: Package, version?: string) => {
       setError(null);
-      queue.enqueue({
-        id: pkg.id,
-        label: action,
-        run: () =>
-          (action === "install"
-            ? api.install(pkg.id, version)
-            : action === "uninstall"
-              ? api.uninstall(pkg.id)
-              : api.upgrade(pkg.id)
-          ).catch((e) => {
-            setError(toWingetError(e));
-            finishBusy(pkg.id);
-          }),
-      });
-      // The queue only knows ids; carry the display name for toasts.
-      setBusy((prev) =>
-        prev[pkg.id]
-          ? { ...prev, [pkg.id]: { ...prev[pkg.id], name: pkg.name || pkg.id } }
-          : prev,
-      );
+      if (enqueue(operation(action, pkg, version)).length > 0) {
+        push(t("toast.alreadyQueued", { name: pkg.name || pkg.id }), "info");
+      }
     },
-    [queue, finishBusy],
+    [enqueue, operation, push],
   );
 
   /// The ARP snapshot must exist before the uninstaller erases the registry
@@ -501,6 +578,7 @@ export default function App() {
           checkbox: { label: t("cleanup.option"), defaultChecked: true },
           onConfirm: (deepClean) => {
             if (deepClean) armDeepClean(pkg);
+            else deepCleanIntents.current.delete(pkg.id);
             enqueueAction("uninstall", pkg);
           },
         });
@@ -511,14 +589,38 @@ export default function App() {
     [enqueueAction, armDeepClean],
   );
 
+  // Search rows for something already installed offer to remove it instead.
+  const handleSearchAction = useCallback(
+    (action: RowAction, pkg: Package) =>
+      handleAction(installedIds.has(pkg.id) ? "uninstall" : action, pkg),
+    [handleAction, installedIds],
+  );
+
+  // Read through a ref so a progress tick does not give every row a new handler.
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  const stopRunning = useCallback(
+    (id: string) => {
+      void api.cancel(id).then((stopped) => {
+        if (stopped) finishBusy(id);
+        else if (busyRef.current[id]) {
+          push(t("toast.cancelFailed", { name: busyRef.current[id].name }), "error");
+        }
+      });
+    },
+    [finishBusy, push],
+  );
+
   const handleCancel = useCallback(
     (pkg: Package) => {
-      const percent = busy[pkg.id]?.percent ?? 0;
-      const stop = () => {
-        void api.cancel(pkg.id).then((stopped) => {
-          if (stopped) finishBusy(pkg.id);
-        });
-      };
+      if (unqueue(pkg.id)) {
+        deepCleanIntents.current.delete(pkg.id);
+        push(t("toast.cancelled"), "info");
+        return;
+      }
+      const percent = busyRef.current[pkg.id]?.percent ?? 0;
+      const stop = () => stopRunning(pkg.id);
       // Losing a nearly-finished install is worth one question.
       if (percent >= 80) {
         setConfirm({
@@ -530,11 +632,15 @@ export default function App() {
         });
         return;
       }
-      queue.remove(pkg.id);
       stop();
     },
-    [busy, finishBusy, queue],
+    [stopRunning, unqueue, push],
   );
+
+  const handleClearQueue = useCallback(() => {
+    for (const id of clearQueue()) deepCleanIntents.current.delete(id);
+    push(t("toast.cancelled"), "info");
+  }, [clearQueue, push]);
 
   const packageFor = useCallback(
     (id: string): Package => {
@@ -560,64 +666,57 @@ export default function App() {
     [enqueueAction, packageFor],
   );
 
+  /**
+   * One upgrade per listed package instead of `winget upgrade --all`, which
+   * knows nothing about pins and would update the skipped packages too.
+   */
   const handleUpgradeAll = useCallback(() => {
-    const targets = upgradable.filter((p) => !pins.set.has(p.id));
-    if (targets.length === 0) return;
+    if (upgradeTargets.length === 0) return;
     setConfirm({
-      title: t("confirm.upgradeAll.title", { n: targets.length }),
+      title: t("confirm.upgradeAll.title", { n: upgradeTargets.length }),
       body: t("confirm.upgradeAll.body"),
-      items: targets.map((p) => p.name || p.id),
+      items: upgradeTargets.map((p) => p.name || p.id),
       confirmLabel: t("updates.upgradeAll"),
       onConfirm: () => {
         setError(null);
-        queue.enqueue({
-          id: "*",
-          label: "upgrade-all",
-          run: () =>
-            api.upgradeAll().catch((e) => {
-              setError(toWingetError(e));
-              finishBusy("*");
-            }),
-        });
+        enqueue(upgradeTargets.map((pkg) => operation("upgrade", pkg)));
       },
     });
-  }, [upgradable, pins.set, queue, finishBusy]);
+  }, [upgradeTargets, enqueue, operation]);
 
   const handleBatchUninstall = useCallback(() => {
-    const ids = [...selection];
-    if (ids.length === 0) return;
+    if (selection.size === 0) return;
+    // The installed name, not the catalogue's: the leftover scan matches it
+    // against what the app registered in Windows, and "Python 3.14" there could
+    // be a different Python.
+    const targets = [...selection].map(
+      (id) => installed.find((p) => p.id === id) ?? packageFor(id),
+    );
     setConfirm({
-      title: t("confirm.uninstallMany.title", { n: ids.length }),
+      title: t("confirm.uninstallMany.title", { n: targets.length }),
       body: t("confirm.uninstallMany.body"),
-      items: ids.map((id) => installed.find((p) => p.id === id)?.name || id),
+      items: targets.map((p) => p.name || p.id),
       confirmLabel: t("action.uninstall"),
       destructive: true,
       checkbox: { label: t("cleanup.option"), defaultChecked: true },
       onConfirm: (deepClean) => {
-        setSelection(new Set());
-        if (deepClean) {
-          for (const id of ids) {
-            const pkg = installed.find((p) => p.id === id);
-            armDeepClean(
-              pkg ?? { id, name: id, version: "", available: null, source: null },
-            );
-          }
+        // Nothing can be added for a package while it is being changed, so
+        // those stay selected. A waiting update gives way to the removal.
+        const running = targets.filter((p) => busyRef.current[p.id]);
+        const ready = targets.filter((p) => !busyRef.current[p.id]);
+        setSelection(new Set(running.map((p) => p.id)));
+        for (const pkg of running) {
+          push(t("toast.alreadyQueued", { name: pkg.name || pkg.id }), "info");
         }
-        // The queue runs these one at a time, which is what winget requires.
-        queue.enqueue(
-          ids.map((id) => ({
-            id,
-            label: "uninstall",
-            run: () =>
-              api.uninstall(id).catch((e) => {
-                setError(toWingetError(e));
-                finishBusy(id);
-              }),
-          })),
-        );
+        for (const pkg of ready) {
+          unqueue(pkg.id);
+          if (deepClean) armDeepClean(pkg);
+          else deepCleanIntents.current.delete(pkg.id);
+        }
+        enqueue(ready.map((pkg) => operation("uninstall", pkg)));
       },
     });
-  }, [selection, installed, queue, finishBusy, armDeepClean]);
+  }, [selection, installed, packageFor, enqueue, unqueue, operation, armDeepClean, push]);
 
   const handleExport = useCallback(async () => {
     try {
@@ -649,9 +748,10 @@ export default function App() {
         body: t("confirm.import.body"),
         confirmLabel: t("installed.import"),
         onConfirm: () =>
-          queue.enqueue({
+          enqueue({
             id: "*",
-            label: "import",
+            action: "import",
+            name: t("installed.import"),
             run: () =>
               api.importList(path).catch((e) => {
                 setError(toWingetError(e));
@@ -662,7 +762,7 @@ export default function App() {
     } catch (e) {
       setError(toWingetError(e));
     }
-  }, [queue, finishBusy]);
+  }, [enqueue, finishBusy]);
 
   const copyId = useCallback(
     (id: string) => {
@@ -710,6 +810,8 @@ export default function App() {
     );
   }
 
+  const importing = busyIds.has("*");
+  const runningName = Object.values(busy)[0]?.name;
   const showFeatured = section === "discover" && debouncedQuery.trim().length < 2;
 
   const listHandlers = {
@@ -739,7 +841,7 @@ export default function App() {
         onThemeChange={setPreference}
         onToggleLog={() => setLogOpen((v) => !v)}
         logOpen={logOpen}
-        appVersion={startup?.appVersion ?? startup?.app_version ?? "0.1.0"}
+        appVersion={startup?.app_version || "0.1.0"}
         lang={lang}
         onLangChange={changeLang}
         onShowShortcuts={() => setShortcuts(true)}
@@ -758,6 +860,36 @@ export default function App() {
                   : undefined
             }
           />
+        )}
+
+        {/* An import belongs to no row, so this is the only sign of it. */}
+        {(pending.length > 0 || importing) && (
+          <div className="selection-bar" role="group" aria-label={t("queue.waiting")}>
+            {importing && (
+              <>
+                <span>{t("queue.importing")}</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => stopRunning("*")}
+                >
+                  {t("queue.stopImport")}
+                </button>
+              </>
+            )}
+            {pending.length > 0 && (
+              <>
+                <span>{t("queue.count", { n: pending.length })}</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={handleClearQueue}
+                >
+                  {t("queue.clear")}
+                </button>
+              </>
+            )}
+          </div>
         )}
 
         {section === "discover" && (
@@ -828,11 +960,7 @@ export default function App() {
                 packages={searchResults}
                 action="install"
                 {...listHandlers}
-                onAction={(action, pkg) =>
-                  installedIds.has(pkg.id)
-                    ? handleAction("uninstall", pkg)
-                    : handleAction(action, pkg)
-                }
+                onAction={handleSearchAction}
               />
             )}
           </>
@@ -949,9 +1077,11 @@ export default function App() {
                 type="button"
                 className="btn btn-primary"
                 onClick={handleUpgradeAll}
-                disabled={busyIds.has("*") || upgradable.length === 0}
+                disabled={upgradeTargets.length === 0}
               >
-                {busyIds.has("*") ? t("updates.upgradingAll") : t("updates.upgradeAll")}
+                {upgradesUnderway && upgradeTargets.length === 0
+                  ? t("updates.upgradingAll")
+                  : t("updates.upgradeAll")}
               </button>
               <span className="counter" aria-live="polite">
                 {t("updates.count", { n: upgradable.length })}
@@ -1049,6 +1179,11 @@ export default function App() {
           }
         >
           <p>{t("elevate.body")}</p>
+          {runningName && (
+            <p role="alert">
+              <strong>{t("elevate.interrupts", { name: runningName })}</strong>
+            </p>
+          )}
         </Modal>
       )}
     </div>

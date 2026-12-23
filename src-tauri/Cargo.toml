@@ -4,8 +4,8 @@ version = "0.1.0"
 description = "Wingman — a friendly GUI for winget"
 authors = ["Rakjsu"]
 edition = "2021"
-# 1.82 for `Option::is_none_or`, used by the table parser.
-rust-version = "1.82"
+# What the locked dependencies need; notify-rust asks for the most.
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/Rakjsu/Wingman"
 
@@ -28,7 +28,6 @@ tauri-plugin-notification = "2"
 tauri-plugin-window-state = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tokio = { version = "1", features = ["process", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 thiserror = "2"
 encoding_rs = "0.8"
@@ -38,12 +37,28 @@ unicode-width = "0.2"
 # Deep-clean uninstall: registry access and recycle-bin deletion.
 winreg = "0.55"
 trash = "5"
+# Restarting elevated: ShellExecuteEx, and waiting for the old copy to exit.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 
 [dev-dependencies]
 proptest = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+# Building a mutex with a restricted access list in the elevation tests.
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }
 
 # Smaller, faster binaries for the shipped build.
 [profile.release]

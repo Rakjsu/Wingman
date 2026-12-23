@@ -1,18 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { OperationAction } from "../lib/types";
 
 export interface QueuedOperation {
   /** Package id, or "*" for whole-catalogue operations. */
   id: string;
-  label: string;
+  action: OperationAction;
+  /** What to call it in messages once it runs. */
+  name: string;
   run: () => Promise<unknown>;
 }
 
 /**
  * Serialises winget operations.
  *
- * winget takes an exclusive lock on its package source, so firing several
- * installs at once makes them fail each other. Everything the user starts goes
+ * Windows Installer refuses to run two MSIs at once, so firing several installs
+ * together makes them fail each other. Everything the user starts goes
  * through here and runs one at a time, in order.
+ *
+ * Every returned function keeps its identity for the life of the component.
+ * The object around them does not, so callers should destructure it rather than
+ * list it as a dependency.
  */
 export function useOperationQueue(onStart: (op: QueuedOperation) => void) {
   const [pending, setPending] = useState<string[]>([]);
@@ -61,6 +68,11 @@ export function useOperationQueue(onStart: (op: QueuedOperation) => void) {
     [pump],
   );
 
+  /**
+   * Add operations to the queue. One per package: a second operation on a
+   * package that is already running or waiting is not added, and its id is
+   * returned so the caller can say so.
+   */
   const enqueue = useCallback(
     (operations: QueuedOperation | QueuedOperation[]) => {
       const list = Array.isArray(operations) ? operations : [operations];
@@ -68,24 +80,44 @@ export function useOperationQueue(onStart: (op: QueuedOperation) => void) {
         ...queue.current.map((op) => op.id),
         ...(active.current ? [active.current] : []),
       ]);
-      // Clicking "Install" twice on the same row should not queue it twice.
-      const fresh = list.filter((op) => !known.has(op.id));
-      queue.current.push(...fresh);
+      const refused: string[] = [];
+      for (const op of list) {
+        if (known.has(op.id)) {
+          refused.push(op.id);
+          continue;
+        }
+        known.add(op.id);
+        queue.current.push(op);
+      }
       setPending(queue.current.map((op) => op.id));
       pump();
+      return refused;
     },
     [pump],
   );
 
+  /** Drop an operation that has not started. False if it is not waiting. */
   const remove = useCallback((id: string) => {
+    const before = queue.current.length;
     queue.current = queue.current.filter((op) => op.id !== id);
+    if (queue.current.length === before) return false;
     setPending(queue.current.map((op) => op.id));
+    return true;
   }, []);
 
+  /** Drop everything that has not started, returning the ids dropped. */
   const clear = useCallback(() => {
+    const dropped = queue.current.map((op) => op.id);
     queue.current = [];
     setPending([]);
+    return dropped;
   }, []);
 
-  return { enqueue, complete, remove, clear, pending };
+  /** Nothing running and nothing waiting. */
+  const isIdle = useCallback(
+    () => active.current === null && queue.current.length === 0,
+    [],
+  );
+
+  return { enqueue, complete, remove, clear, isIdle, pending };
 }

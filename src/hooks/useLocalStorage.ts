@@ -44,7 +44,5 @@ export function useStringSet(key: string) {
     [setItems],
   );
 
-  const clear = useCallback(() => setItems([]), [setItems]);
-
-  return { set, items, toggle, clear, setItems };
+  return { set, toggle };
 }

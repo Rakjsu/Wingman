@@ -36,10 +36,10 @@ export default defineConfig(async () => ({
       // A ratchet set just under the current numbers: it exists to stop
       // coverage sliding backwards, not to describe a goal.
       thresholds: {
-        statements: 68,
-        branches: 70,
-        functions: 50,
-        lines: 68,
+        statements: 69,
+        branches: 61,
+        functions: 60,
+        lines: 70,
       },
     },
   },

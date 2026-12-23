@@ -54,11 +54,12 @@ sources.
 
 Kept locally, and never transmitted:
 
-| Data                                                                        | Location                      | Retention              |
-| --------------------------------------------------------------------------- | ----------------------------- | ---------------------- |
-| Operation logs, including the identifiers of packages you install or remove | `%LOCALAPPDATA%\Wingman\logs` | 14 days, rotated daily |
-| Theme, language, favorites, pins, operation history                         | Local storage inside the app  | Until cleared          |
-| Window size and position                                                    | Tauri window-state plugin     | Until cleared          |
+| Data                                                                        | Location                         | Retention              |
+| --------------------------------------------------------------------------- | -------------------------------- | ---------------------- |
+| Operation logs, including the identifiers of packages you install or remove | `%LOCALAPPDATA%\Wingman\logs`    | 14 days, rotated daily |
+| Registry keys removed by deep-clean uninstalls, as `.reg` backups           | `%LOCALAPPDATA%\Wingman\backups` | Until you delete them  |
+| Theme, language, favorites, pins, operation history                         | Local storage inside the app     | Until cleared          |
+| Window size and position                                                    | Tauri window-state plugin        | Until cleared          |
 
 The logs name the software on your machine, so treat them as personal data:
 review before attaching one to a public issue.
