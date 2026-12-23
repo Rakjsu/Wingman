@@ -40,5 +40,3 @@ export function errorMessage(error: WingetError): string {
 
 export const needsElevation = (e: WingetError) => e.kind === "NeedsElevation";
 export const isCancellation = (e: WingetError) => e.kind === "Cancelled";
-export const isRetryable = (e: WingetError) =>
-  e.kind === "SourceBusy" || e.kind === "Network" || e.kind === "Timeout";

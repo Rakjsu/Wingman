@@ -1,12 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimum surface Wingman's main window needs: opening the log folder and package homepages, and picking a file for list import/export.",
+  "description": "Minimum surface Wingman's main window needs: picking a file for list import/export and showing notifications. Opening links and folders goes through Wingman's own commands, which validate the target.",
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "opener:allow-open-path",
-    "opener:allow-open-url",
     "dialog:allow-open",
     "dialog:allow-save",
     "notification:default"

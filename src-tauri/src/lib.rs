@@ -1,5 +1,6 @@
 mod cleanup;
 mod commands;
+mod elevation;
 mod error;
 mod logging;
 mod winget;
@@ -14,10 +15,26 @@ pub fn parse_packages_for_tests(output: &str) -> Vec<Package> {
     winget::parse_packages(output)
 }
 
+/// Same, for the update list, which is read more strictly.
+pub fn parse_upgradable_for_tests(output: &str) -> Vec<Package> {
+    winget::parse_upgradable(output)
+}
+
+/// The exit codes Wingman reacts to, with winget's own name for each, so the
+/// integration tests can check them against the installed winget.
+pub fn exit_codes_for_tests() -> &'static [(i32, &'static str)] {
+    error::exit_code::SYMBOLS
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Held for the process lifetime so the background log writer keeps flushing.
     let _log_guard = logging::init();
+    // Must come before the single-instance plugin looks for another copy.
+    elevation::wait_for_previous_instance();
+    if elevation::defer_to_elevated_instance() {
+        return;
+    }
 
     let state = AppState::default();
     let registry = state.registry.clone();
@@ -65,7 +82,6 @@ pub fn run() {
             commands::install,
             commands::uninstall,
             commands::upgrade,
-            commands::upgrade_all,
             commands::cancel,
             commands::export_list,
             commands::import_list,
@@ -75,7 +91,6 @@ pub fn run() {
             commands::relaunch_elevated,
             commands::open_log_dir,
             commands::open_url,
-            commands::show_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Wingman");

@@ -40,6 +40,23 @@ fn winget_is_available() {
     );
 }
 
+/// The mapping was once written from memory and two thirds of it were wrong, so
+/// ask winget what each number means.
+#[test]
+#[ignore = "requires winget on PATH"]
+fn exit_codes_match_winget() {
+    for (code, symbol) in wingman_lib::exit_codes_for_tests() {
+        let hex = format!("0x{code:08X}");
+        let out = winget_output(&["error", &hex, "--disable-interactivity"])
+            .unwrap_or_else(|| panic!("winget error {hex} should succeed"));
+        let expected = format!("APPINSTALLER_CLI_ERROR_{symbol}");
+        assert!(
+            out.split_whitespace().any(|word| word == expected),
+            "{hex} should be {expected}, winget says: {out}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires winget on PATH and network access"]
 fn search_finds_vscode() {
@@ -75,6 +92,34 @@ fn list_installed_is_not_empty() {
         !packages.is_empty(),
         "a development machine should have at least one package"
     );
+}
+
+/// winget prints how many updates it listed, which makes a good check that the
+/// stricter reading of this table loses none of them.
+#[test]
+#[ignore = "requires winget on PATH"]
+fn no_listed_upgrade_is_lost() {
+    let out = winget_output(&[
+        "upgrade",
+        "--include-unknown",
+        "--disable-interactivity",
+        "--accept-source-agreements",
+    ])
+    .expect("winget upgrade should succeed");
+    let Some(announced) = out.lines().find_map(|line| {
+        line.trim()
+            .strip_suffix(" upgrades available.")?
+            .parse::<usize>()
+            .ok()
+    }) else {
+        return; // Everything is up to date.
+    };
+
+    let ordinary = wingman_lib::parse_upgradable_for_tests(&out)
+        .into_iter()
+        .filter(|p| !p.requires_explicit_upgrade)
+        .count();
+    assert_eq!(ordinary, announced);
 }
 
 #[test]

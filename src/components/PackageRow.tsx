@@ -28,6 +28,22 @@ const IDLE_LABEL = {
   upgrade: "action.upgrade",
 } as const;
 
+interface PackageRowProps {
+  pkg: Package;
+  action: RowAction;
+  state: RowState;
+  selectable?: boolean;
+  showPin?: boolean;
+  onAction: (action: RowAction, pkg: Package) => void;
+  onCancel: (pkg: Package) => void;
+  onToggleFavorite: (id: string) => void;
+  onTogglePin?: (id: string) => void;
+  onToggleSelect?: (id: string) => void;
+  onDetails: (pkg: Package) => void;
+  onCopyId?: (id: string) => void;
+  onOpenHomepage?: (pkg: Package) => void;
+}
+
 function PackageRowInner({
   pkg,
   action,
@@ -42,25 +58,11 @@ function PackageRowInner({
   onDetails,
   onCopyId,
   onOpenHomepage,
-}: {
-  pkg: Package;
-  action: RowAction;
-  state: RowState;
-  selectable?: boolean;
-  showPin?: boolean;
-  onAction: (action: RowAction, pkg: Package) => void;
-  onCancel: (pkg: Package) => void;
-  onToggleFavorite: (id: string) => void;
-  onTogglePin?: (id: string) => void;
-  onToggleSelect?: (id: string) => void;
-  onDetails: (pkg: Package) => void;
-  onCopyId?: (id: string) => void;
-  onOpenHomepage?: (pkg: Package) => void;
-}) {
+}: PackageRowProps) {
   const { busy, queued, percent, installed, favorite, pinned, selected } = state;
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const displayName = pkg.name || pkg.id;
-  const matchedOn = pkg.matchedOn ?? pkg.matched_on ?? null;
+  const matchedOn = pkg.matched_on ?? null;
   const isInstallBlocked = action === "install" && installed;
 
   return (
@@ -178,11 +180,15 @@ function PackageRowInner({
           <span className="sr-only">{t("action.details")}</span>
         </button>
 
-        {busy ? (
+        {busy || queued ? (
           <button
             type="button"
             className="btn btn-ghost"
-            onClick={() => onCancel(pkg)}
+            onClick={(event) => {
+              // This button and the one below swap places under the pointer, so
+              // the second half of a double-click would undo the first.
+              if (event.detail <= 1) onCancel(pkg);
+            }}
             title={t("action.cancel")}
           >
             <IconX />
@@ -192,14 +198,12 @@ function PackageRowInner({
           <button
             type="button"
             className={`btn btn-${action}`}
-            disabled={isInstallBlocked || queued}
-            onClick={() => onAction(action, pkg)}
+            disabled={isInstallBlocked}
+            onClick={(event) => {
+              if (event.detail <= 1) onAction(action, pkg);
+            }}
           >
-            {isInstallBlocked
-              ? t("action.installed")
-              : queued
-                ? t("queue.waiting")
-                : t(IDLE_LABEL[action])}
+            {isInstallBlocked ? t("action.installed") : t(IDLE_LABEL[action])}
           </button>
         )}
       </div>
@@ -261,4 +265,21 @@ function PackageRowInner({
   );
 }
 
-export const PackageRow = memo(PackageRowInner);
+function shallowEqual<T extends object>(a: T, b: T): boolean {
+  const keys = Object.keys(a) as (keyof T)[];
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.is(a[key], b[key]))
+  );
+}
+
+/**
+ * `state` is a fresh object on every render of the list, so the default
+ * comparison never matched and one progress tick redrew every visible row.
+ * Compare what it holds instead.
+ */
+export const PackageRow = memo(
+  PackageRowInner,
+  ({ state: prevState, ...prev }, { state: nextState, ...next }) =>
+    shallowEqual(prevState, nextState) && shallowEqual(prev, next),
+);

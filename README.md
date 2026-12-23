@@ -12,7 +12,7 @@ up to date — without opening a terminal.
 [![License: MIT](https://img.shields.io/badge/license-MIT-4f6ef7.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows)](#requirements)
 [![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-24C8DB?style=flat-square&logo=tauri)](https://tauri.app/)
-[![Rust](https://img.shields.io/badge/rust-1.82%2B-CE422B?style=flat-square&logo=rust)](https://rustup.rs/)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-CE422B?style=flat-square&logo=rust)](https://rustup.rs/)
 [![CI](https://img.shields.io/github/actions/workflow/status/Rakjsu/Wingman/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Rakjsu/Wingman/actions)
 
 </div>
@@ -73,7 +73,8 @@ invocation you could have typed yourself.
   folders, registry keys, autostart entries and shortcuts it left behind and
   offers them for removal. Everything is previewed first, folders go to the
   Recycle Bin, and registry keys are backed up to a `.reg` file before deletion
-- Package details: publisher, licence, description, homepage, and every installable version
+- Package details: publisher, licence, description, homepage, and the 15 most
+  recent versions, any of which you can install
 - Export your package list and import it on another machine
 
 **Staying current**
@@ -85,7 +86,8 @@ invocation you could have typed yourself.
 
 **While it runs**
 
-- A real progress bar, read from winget's own output
+- A progress bar on the row, with a percentage when winget reports one (1.29 and
+  newer do not report any to other programs)
 - Cancel any operation — Wingman kills the whole process tree, not just winget
 - A live activity log you can copy, plus daily rotated logs on disk
 - Failures explain themselves, and offer to relaunch as administrator when that is the actual problem
@@ -128,14 +130,14 @@ winget install Rakjsu.Wingman
 | winget      | 1.6 — ships as "App Installer" from the Microsoft Store                      |
 | WebView2    | Preinstalled on Windows 11; installed by the Wingman installer on Windows 10 |
 
-Wingman checks all of this at startup and walks you through anything missing.
+Wingman checks winget at startup and walks you through installing or updating it.
 
 ## Build from source
 
 **Prerequisites**
 
-- [Rust](https://rustup.rs/) 1.82+ with the MSVC toolchain
-- [Node.js](https://nodejs.org/) 20 LTS or newer
+- [Rust](https://rustup.rs/) 1.89+ with the MSVC toolchain
+- [Node.js](https://nodejs.org/) 20.19+, 22.13+ or 24+
 - [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the "Desktop development with C++" workload
 
 **Run it**
@@ -186,9 +188,9 @@ A few decisions worth knowing about:
 - **Arguments, never a shell.** Package identifiers are passed as separate argv
   entries and validated first, so nothing a package is named can turn into a
   command.
-- **One operation at a time.** winget takes an exclusive lock on its package
-  source, so everything you start is queued and run in order rather than fired
-  in parallel.
+- **One operation at a time.** Windows Installer refuses to run two MSIs at once,
+  so everything you start is queued and run in order rather than fired in
+  parallel. You can drop anything that is still waiting.
 - **Errors are typed.** winget's exit codes are mapped onto a Rust enum, which is
   what lets the interface offer "restart as administrator" instead of printing
   `0x8A150019`.
@@ -256,14 +258,17 @@ Accept the "Restart as administrator" prompt. Some packages write to locations a
 normal user cannot touch.
 
 **"winget is busy with another operation."**
-Something else — Windows Update, another winget window, or a second copy of
-Wingman — holds the source lock. Wingman retries automatically; if it persists,
-close the other one.
+Another installer is running, such as Windows Update or a second winget window,
+and Windows runs only one at a time. Wingman does not retry installs, updates or
+removals: start the operation again once the other one finishes.
 
 **An operation appears stuck.**
-Press Cancel; the whole process tree is killed. Anything silent for 30 minutes is
-stopped automatically. The activity log and `%LOCALAPPDATA%\Wingman\logs` have
-the details.
+A large download or install can go a long time without printing anything, so
+silence alone does not mean it is stuck. If you are sure it is, press Cancel: the
+whole process tree is killed. Windows may refuse when the installer runs as
+administrator and Wingman does not. Anything silent for four hours is stopped
+automatically. The activity log and `%LOCALAPPDATA%\Wingman\logs` have the
+details.
 
 ## Contributing
 

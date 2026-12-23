@@ -11,7 +11,7 @@ This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md). By particip
 **Required tooling**
 
 - [Rust](https://rustup.rs/) with the MSVC toolchain (`rustup default stable-msvc`)
-- [Node.js](https://nodejs.org/) 20 LTS or newer
+- [Node.js](https://nodejs.org/) 20.19+, 22.13+ or 24+
 - [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++)
 - [WebView2 runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (preinstalled on Windows 11)
 - `winget` in `PATH` — verify with `winget --version`
@@ -60,7 +60,7 @@ Before opening a PR, please run:
 npx tsc --noEmit
 npm run lint
 npm run format:check
-npm run test
+npx vitest run --coverage
 npm run build
 
 # Backend: formatting, lint, tests
@@ -70,8 +70,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --lib
 ```
 
-CI runs exactly these. There is also a set of integration tests that drive the
-real winget on your machine:
+CI runs these, plus `npm audit`, `cargo audit` and `cargo deny`. There is also a
+set of integration tests that drive the real winget on your machine; CI runs them
+without blocking on the result:
 
 ```powershell
 cd src-tauri

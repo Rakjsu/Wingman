@@ -1,10 +1,11 @@
 use crate::cleanup::{CleanResultDto, CleanupStore, ScanResultDto};
+use crate::elevation;
 use crate::error::WingetError;
 use crate::logging;
 use crate::winget::{self, Backend, OpRegistry, Package, PackageDetails, SearchCache};
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 #[derive(Default)]
 pub struct AppState {
@@ -96,6 +97,11 @@ pub async fn show(id: String) -> Result<PackageDetails, WingetError> {
 // Mutating operations
 // ---------------------------------------------------------------------------
 
+/// Run a winget operation and report how it ended through `winget-done`.
+///
+/// The event is the only report. `Err` here means the operation never got that
+/// far, so the frontend can treat a rejected call and a failed operation as two
+/// different things instead of showing every failure twice.
 async fn perform(
     app: AppHandle,
     registry: Arc<OpRegistry>,
@@ -131,16 +137,16 @@ async fn perform(
         Err(e) => tracing::error!(action, op_id = %op_id, error = %e, "operation failed"),
     }
 
-    let _ = app.emit(
+    app.emit(
         "winget-done",
         DoneEvent {
             id: op_id,
             action: action.to_string(),
             ok: result.is_ok(),
-            error: result.as_ref().err().cloned(),
+            error: result.err(),
         },
-    );
-    result
+    )
+    .map_err(|e| WingetError::Io(e.to_string()))
 }
 
 #[tauri::command]
@@ -190,25 +196,6 @@ pub async fn upgrade(
         .map(String::from)
         .collect();
     perform(app, registry, cache, "upgrade", id, args).await
-}
-
-#[tauri::command]
-pub async fn upgrade_all(app: AppHandle, state: State<'_, AppState>) -> Result<(), WingetError> {
-    let registry = state.registry.clone();
-    let cache = state.cache.clone();
-    let args = [
-        "upgrade",
-        "--all",
-        "--silent",
-        "--include-unknown",
-        "--accept-package-agreements",
-        "--accept-source-agreements",
-        "--disable-interactivity",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    perform(app, registry, cache, "upgrade-all", "*".to_string(), args).await
 }
 
 /// Async so `taskkill` never blocks the window: synchronous Tauri commands run
@@ -309,34 +296,27 @@ pub async fn clean_leftovers(
 // Shell integration
 // ---------------------------------------------------------------------------
 
-/// Relaunch Wingman elevated. Windows has no way to raise the privileges of a
-/// live process, so this starts a new elevated instance and exits this one.
+/// Relaunch Wingman elevated: start a new elevated instance and exit this one.
 #[tauri::command]
-pub async fn relaunch_elevated(app: AppHandle) -> Result<(), WingetError> {
+pub async fn relaunch_elevated(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), WingetError> {
     let exe = std::env::current_exe().map_err(|e| WingetError::Io(e.to_string()))?;
-    let exe = exe.to_string_lossy().to_string();
-    tracing::info!(exe = %exe, "relaunching elevated");
+    tracing::info!(exe = %exe.display(), "relaunching elevated");
 
-    // The path is bound as an argument instead of being interpolated into the
-    // script body, so quotes inside it cannot alter the command. Async because
-    // the UAC consent prompt blocks until the user answers.
-    let status = tokio::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            "Start-Process -FilePath $args[0] -Verb RunAs",
-            &exe,
-        ])
-        .status()
+    // The consent prompt blocks until the user answers.
+    let accepted = tokio::task::spawn_blocking(move || elevation::launch_elevated(&exe))
         .await
+        .map_err(|e| WingetError::Io(e.to_string()))?
         .map_err(|e| WingetError::Io(e.to_string()))?;
-
-    if !status.success() {
-        // The user dismissed the UAC prompt; stay running and unelevated.
+    if !accepted {
+        // Stay running and unelevated.
         return Err(WingetError::NeedsElevation);
     }
+
+    // Same rule as closing the window: nothing keeps installing unwatched.
+    state.registry.cancel_all().await;
     app.exit(0);
     Ok(())
 }
@@ -360,13 +340,4 @@ pub fn open_url(app: AppHandle, url: String) -> Result<(), WingetError> {
     tauri_plugin_opener::OpenerExt::opener(&app)
         .open_url(url, None::<&str>)
         .map_err(|e| WingetError::Io(e.to_string()))
-}
-
-#[tauri::command]
-pub fn show_window(app: AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
 }

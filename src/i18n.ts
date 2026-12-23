@@ -2,7 +2,6 @@ export type Lang = "en" | "pt" | "es";
 
 const en = {
   "app.title": "Wingman",
-  "app.tagline": "A friendly GUI for winget",
 
   "nav.discover": "Discover",
   "nav.installed": "Installed",
@@ -12,7 +11,6 @@ const en = {
   "nav.section.activity": "Activity",
 
   "search.placeholder": "Search packages…",
-  "search.hint": "Type at least 2 characters",
   "search.loading": "Searching…",
   "search.results": "{n} result|{n} results",
   "search.empty": "No packages matched “{q}”.",
@@ -23,7 +21,6 @@ const en = {
   "favorites.title": "Your favorites",
   "favorites.add": "Add to favorites",
   "favorites.remove": "Remove from favorites",
-  "favorites.empty": "Star a package to pin it here.",
 
   "installed.refresh": "Refresh",
   "installed.empty": "Nothing installed through winget yet.",
@@ -110,11 +107,12 @@ const en = {
   "toast.installed": "{name} installed",
   "toast.uninstalled": "{name} removed",
   "toast.upgraded": "{name} updated",
-  "toast.upgradedAll": "All packages updated",
   "toast.cancelled": "Operation cancelled",
+  "toast.cancelFailed":
+    "Windows did not let Wingman stop {name}. Its installer may still be running.",
+  "toast.alreadyQueued": "{name} already has an operation running or waiting.",
   "toast.exported": "List exported",
   "toast.imported": "List imported",
-  "toast.copied": "Copied to clipboard",
   "toast.updatesAvailable": "{n} update available|{n} updates available",
 
   "error.title": "Something went wrong",
@@ -137,6 +135,8 @@ const en = {
   "elevate.body":
     "Windows requires elevation to change this package. Wingman can restart with administrator rights.",
   "elevate.action": "Restart as administrator",
+  "elevate.interrupts":
+    "Still running: {name}. Restarting now stops it halfway and drops anything waiting. To avoid a broken install, let it finish first.",
   "elevate.later": "Not now",
 
   "onboarding.title": "winget is required",
@@ -154,8 +154,6 @@ const en = {
   "a11y.busy": "Working",
   "a11y.selectPackage": "Select {name}",
 
-  "shortcut.hint": "Ctrl+F search · Ctrl+1/2/3 sections · Esc close",
-
   "lang.label": "Language",
   "shortcuts.title": "Keyboard shortcuts",
   "shortcuts.open": "Keyboard shortcuts",
@@ -169,6 +167,10 @@ const en = {
   "sort.direction": "Reverse order",
   "a11y.skip": "Skip to content",
   "queue.waiting": "Queued",
+  "queue.count": "{n} operation waiting|{n} operations waiting",
+  "queue.clear": "Cancel waiting",
+  "queue.importing": "Importing a list…",
+  "queue.stopImport": "Stop importing",
   "error.InvalidQuery": "That search query is not valid.",
   "toast.copiedId": "Identifier copied",
   "confirm.cancel.title": "Stop installing {name}?",
@@ -205,14 +207,12 @@ const en = {
   "cleanup.done": "{n} leftover removed|{n} leftovers removed",
   "cleanup.partial": "Removed: {n} · Failed: {m}",
   "cleanup.backupAt": "Registry backup saved to {path}",
-  "cleanup.scanning": "Checking for leftovers…",
 } as const;
 
 export type TKey = keyof typeof en;
 
 const pt: Record<TKey, string> = {
   "app.title": "Wingman",
-  "app.tagline": "Uma interface amigável para o winget",
 
   "nav.discover": "Descobrir",
   "nav.installed": "Instalados",
@@ -222,7 +222,6 @@ const pt: Record<TKey, string> = {
   "nav.section.activity": "Atividade",
 
   "search.placeholder": "Buscar pacotes…",
-  "search.hint": "Digite ao menos 2 caracteres",
   "search.loading": "Buscando…",
   "search.results": "{n} resultado|{n} resultados",
   "search.empty": "Nenhum pacote encontrado para “{q}”.",
@@ -233,7 +232,6 @@ const pt: Record<TKey, string> = {
   "favorites.title": "Seus favoritos",
   "favorites.add": "Adicionar aos favoritos",
   "favorites.remove": "Remover dos favoritos",
-  "favorites.empty": "Marque um pacote com estrela para fixá-lo aqui.",
 
   "installed.refresh": "Atualizar",
   "installed.empty": "Nada instalado pelo winget ainda.",
@@ -320,11 +318,12 @@ const pt: Record<TKey, string> = {
   "toast.installed": "{name} instalado",
   "toast.uninstalled": "{name} removido",
   "toast.upgraded": "{name} atualizado",
-  "toast.upgradedAll": "Todos os pacotes atualizados",
   "toast.cancelled": "Operação cancelada",
+  "toast.cancelFailed":
+    "O Windows não deixou o Wingman parar {name}. O instalador pode continuar rodando.",
+  "toast.alreadyQueued": "{name} já tem uma operação em andamento ou na fila.",
   "toast.exported": "Lista exportada",
   "toast.imported": "Lista importada",
-  "toast.copied": "Copiado para a área de transferência",
   "toast.updatesAvailable": "{n} atualização disponível|{n} atualizações disponíveis",
 
   "error.title": "Algo deu errado",
@@ -350,6 +349,8 @@ const pt: Record<TKey, string> = {
   "elevate.body":
     "O Windows exige elevação para alterar este pacote. O Wingman pode reiniciar com direitos de administrador.",
   "elevate.action": "Reiniciar como administrador",
+  "elevate.interrupts":
+    "Ainda em andamento: {name}. Reiniciar agora interrompe no meio e descarta o que está na fila. Para não deixar uma instalação quebrada, espere terminar.",
   "elevate.later": "Agora não",
 
   "onboarding.title": "O winget é necessário",
@@ -367,8 +368,6 @@ const pt: Record<TKey, string> = {
   "a11y.busy": "Processando",
   "a11y.selectPackage": "Selecionar {name}",
 
-  "shortcut.hint": "Ctrl+F buscar · Ctrl+1/2/3 seções · Esc fechar",
-
   "lang.label": "Idioma",
   "shortcuts.title": "Atalhos de teclado",
   "shortcuts.open": "Atalhos de teclado",
@@ -382,6 +381,10 @@ const pt: Record<TKey, string> = {
   "sort.direction": "Inverter ordem",
   "a11y.skip": "Pular para o conteúdo",
   "queue.waiting": "Na fila",
+  "queue.count": "{n} operação na fila|{n} operações na fila",
+  "queue.clear": "Cancelar a fila",
+  "queue.importing": "Importando uma lista…",
+  "queue.stopImport": "Parar a importação",
   "error.InvalidQuery": "Essa busca não é válida.",
   "toast.copiedId": "Identificador copiado",
   "confirm.cancel.title": "Parar a instalação de {name}?",
@@ -418,12 +421,10 @@ const pt: Record<TKey, string> = {
   "cleanup.done": "{n} sobra removida|{n} sobras removidas",
   "cleanup.partial": "Removidos: {n} · Falharam: {m}",
   "cleanup.backupAt": "Backup do registro salvo em {path}",
-  "cleanup.scanning": "Verificando sobras…",
 };
 
 const es: Record<TKey, string> = {
   "app.title": "Wingman",
-  "app.tagline": "Una interfaz amigable para winget",
 
   "nav.discover": "Descubrir",
   "nav.installed": "Instalados",
@@ -433,7 +434,6 @@ const es: Record<TKey, string> = {
   "nav.section.activity": "Actividad",
 
   "search.placeholder": "Buscar paquetes…",
-  "search.hint": "Escribe al menos 2 caracteres",
   "search.loading": "Buscando…",
   "search.results": "{n} resultado|{n} resultados",
   "search.empty": "Ningún paquete coincide con “{q}”.",
@@ -444,7 +444,6 @@ const es: Record<TKey, string> = {
   "favorites.title": "Tus favoritos",
   "favorites.add": "Añadir a favoritos",
   "favorites.remove": "Quitar de favoritos",
-  "favorites.empty": "Marca un paquete con una estrella para fijarlo aquí.",
 
   "installed.refresh": "Actualizar",
   "installed.empty": "Todavía no hay nada instalado con winget.",
@@ -531,11 +530,12 @@ const es: Record<TKey, string> = {
   "toast.installed": "{name} instalado",
   "toast.uninstalled": "{name} eliminado",
   "toast.upgraded": "{name} actualizado",
-  "toast.upgradedAll": "Todos los paquetes actualizados",
   "toast.cancelled": "Operación cancelada",
+  "toast.cancelFailed":
+    "Windows no dejó que Wingman detuviera {name}. El instalador puede seguir en marcha.",
+  "toast.alreadyQueued": "{name} ya tiene una operación en curso o en cola.",
   "toast.exported": "Lista exportada",
   "toast.imported": "Lista importada",
-  "toast.copied": "Copiado al portapapeles",
   "toast.updatesAvailable":
     "{n} actualización disponible|{n} actualizaciones disponibles",
 
@@ -561,6 +561,8 @@ const es: Record<TKey, string> = {
   "elevate.body":
     "Windows exige elevación para cambiar este paquete. Wingman puede reiniciarse como administrador.",
   "elevate.action": "Reiniciar como administrador",
+  "elevate.interrupts":
+    "Todavía en curso: {name}. Reiniciar ahora lo detiene a la mitad y descarta lo que está en cola. Para no dejar una instalación rota, espera a que termine.",
   "elevate.later": "Ahora no",
 
   "onboarding.title": "winget es obligatorio",
@@ -578,8 +580,6 @@ const es: Record<TKey, string> = {
   "a11y.busy": "Procesando",
   "a11y.selectPackage": "Seleccionar {name}",
 
-  "shortcut.hint": "Ctrl+F buscar · Ctrl+1/2/3 secciones · Esc cerrar",
-
   "lang.label": "Idioma",
   "shortcuts.title": "Atajos de teclado",
   "shortcuts.open": "Atajos de teclado",
@@ -593,6 +593,10 @@ const es: Record<TKey, string> = {
   "sort.direction": "Invertir orden",
   "a11y.skip": "Saltar al contenido",
   "queue.waiting": "En cola",
+  "queue.count": "{n} operación en cola|{n} operaciones en cola",
+  "queue.clear": "Cancelar la cola",
+  "queue.importing": "Importando una lista…",
+  "queue.stopImport": "Detener la importación",
   "error.InvalidQuery": "Esa búsqueda no es válida.",
   "toast.copiedId": "Identificador copiado",
   "confirm.cancel.title": "¿Detener la instalación de {name}?",
@@ -629,7 +633,6 @@ const es: Record<TKey, string> = {
   "cleanup.done": "{n} resto eliminado|{n} restos eliminados",
   "cleanup.partial": "Eliminados: {n} · Fallaron: {m}",
   "cleanup.backupAt": "Copia del registro guardada en {path}",
-  "cleanup.scanning": "Buscando restos…",
 };
 
 export const dictionaries: Record<Lang, Record<TKey, string>> = { en, pt, es };

@@ -1,10 +1,10 @@
 use crate::error::WingetError;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthChar;
@@ -16,8 +16,17 @@ use unicode_width::UnicodeWidthChar;
 pub const MIN_SUPPORTED_VERSION: (u32, u32) = (1, 6);
 /// Catalogue reads. Long enough for a cold source refresh over a slow link.
 const LIST_TIMEOUT_SECS: u64 = 90;
-/// An installer that has produced no output at all for this long is wedged.
-const ACTION_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
+/// Last resort for an operation that never ends. Silence proves nothing: since
+/// 1.29 winget prints no progress at all when its output is a pipe, so a large
+/// download or install is legitimately quiet from start to finish. A person who
+/// can see that something is stuck has the Cancel button.
+const ACTION_IDLE_TIMEOUT_SECS: u64 = 4 * 60 * 60;
+/// Keeps console programs from flashing a window behind the UI.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// How many of winget's last stdout lines explain a failure it did not write to
+/// stderr — enough for "Installer failed with exit code: …" plus the log path.
+const FAILURE_TAIL_LINES: usize = 3;
 const MAX_QUERY_LEN: usize = 200;
 const SEARCH_CACHE_CAPACITY: usize = 20;
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -32,6 +41,9 @@ pub struct Package {
     /// Populated by `search` when winget reports why a package matched
     /// (moniker, tag, …). Useful to explain surprising results to the user.
     pub matched_on: Option<String>,
+    /// winget lists these apart and leaves them out of `upgrade --all`: their
+    /// manifest asks to be updated only when named. Set by `list_upgradable`.
+    pub requires_explicit_upgrade: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -177,26 +189,42 @@ fn slice_cols(line: &str, start: usize, end: Option<usize>) -> String {
     out.trim().to_string()
 }
 
-/// Parse a winget table into (header, value) pairs per row.
+const KNOWN_COLS: &[&str] = &["Name", "Id", "Version", "Match", "Available", "Source"];
+
+/// (header, value) pairs, in column order.
+type Row = Vec<(String, String)>;
+
+struct ParsedLine {
+    row: Row,
+    /// Whether the line has the gaps a table row must have; see `fits_columns`.
+    fits: bool,
+}
+
+/// winget leaves at least one blank before every column, so a real row has a
+/// space right before each column starts. Prose is usually cut in mid-word.
+fn fits_columns(line: &str, cols: &[(String, usize)]) -> bool {
+    let mut col = 0usize;
+    for ch in line.chars() {
+        let next = col + UnicodeWidthChar::width(ch).unwrap_or(0);
+        if ch != ' '
+            && cols
+                .iter()
+                .any(|(_, start)| (col + 1..=next).contains(start))
+        {
+            return false;
+        }
+        col = next;
+    }
+    true
+}
+
+/// Where each column starts, in display columns. Empty when `header` is not a
+/// usable header.
 ///
-/// Column boundaries come from the *header* line, not the dashed separator:
-/// the separator is one continuous run of dashes, so it carries no column
-/// information. Lines are split on both `\r` and `\n` because winget rewrites
-/// its progress bar with carriage returns, which otherwise buries the header
-/// inside one enormous logical line.
-pub fn parse_table(output: &str) -> Vec<Vec<(String, String)>> {
-    const KNOWN_COLS: &[&str] = &["Name", "Id", "Version", "Match", "Available", "Source"];
-
-    let lines: Vec<&str> = output.split(['\n', '\r']).collect();
-    let header_idx = match lines.iter().position(|l| {
-        let t = l.trim_start();
-        t.starts_with("Name") && l.contains("Id")
-    }) {
-        Some(i) => i,
-        None => return Vec::new(),
-    };
-    let header = lines[header_idx];
-
+/// Boundaries come from the *header* line, not the dashed separator: the
+/// separator is one continuous run of dashes, so it carries no column
+/// information.
+fn header_columns(header: &str) -> Vec<(String, usize)> {
     let header_chars: Vec<char> = header.chars().collect();
     let mut cols: Vec<(String, usize)> = Vec::new();
     let mut cursor = 0usize;
@@ -216,31 +244,72 @@ pub fn parse_table(output: &str) -> Vec<Vec<(String, String)>> {
     if cols.len() < 2 {
         return Vec::new();
     }
+    cols
+}
 
-    let starts: Vec<usize> = cols.iter().map(|(_, s)| *s).collect();
-    let names: Vec<String> = cols.iter().map(|(n, _)| n.clone()).collect();
+/// Parse every table in winget's output.
+///
+/// `winget upgrade` can print a second one, for packages that must be named to
+/// be updated, and it has its own column widths — reading it with the first
+/// table's boundaries yields ids cut in half.
+///
+/// Lines are split on both `\r` and `\n` because winget rewrites its progress
+/// bar with carriage returns, which otherwise buries the header inside one
+/// enormous logical line.
+fn parse_tables(output: &str) -> Vec<Vec<ParsedLine>> {
+    let mut tables: Vec<Vec<ParsedLine>> = Vec::new();
+    let mut cols: Vec<(String, usize)> = Vec::new();
 
-    let mut rows = Vec::new();
-    for line in lines.iter().skip(header_idx + 1) {
+    for line in output.split(['\n', '\r']) {
+        let is_header = if tables.is_empty() {
+            line.trim_start().starts_with("Name") && line.contains("Id")
+        } else {
+            // Past the first header, a package may well be called "Name…", so
+            // only a line made entirely of column titles starts a new table.
+            let mut words = line.split_whitespace();
+            words.next() == Some("Name") && words.all(|w| KNOWN_COLS.contains(&w))
+        };
+        if is_header {
+            let next = header_columns(line);
+            if !next.is_empty() {
+                cols = next;
+                tables.push(Vec::new());
+            } else if tables.is_empty() {
+                // The one line that looked like a header was not usable.
+                return tables;
+            }
+            continue;
+        }
+
+        // `is_noise` also covers the dashed separator.
         if is_noise(line) {
             continue;
         }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('-') && trimmed.chars().all(|c| c == '-' || c == ' ') {
+        let Some(rows) = tables.last_mut() else {
             continue;
-        }
-        let mut row: Vec<(String, String)> = Vec::with_capacity(names.len());
-        for i in 0..starts.len() {
-            let end = if i + 1 < starts.len() {
-                Some(starts[i + 1])
-            } else {
-                None
-            };
-            row.push((names[i].clone(), slice_cols(line, starts[i], end)));
-        }
-        rows.push(row);
+        };
+        rows.push(ParsedLine {
+            row: cols
+                .iter()
+                .enumerate()
+                .map(|(i, (name, start))| {
+                    let end = cols.get(i + 1).map(|(_, next)| *next);
+                    (name.clone(), slice_cols(line, *start, end))
+                })
+                .collect(),
+            fits: fits_columns(line, &cols),
+        });
     }
-    rows
+    tables
+}
+
+/// Parse winget table output into (header, value) pairs per row.
+pub fn parse_table(output: &str) -> Vec<Row> {
+    parse_tables(output)
+        .into_iter()
+        .flatten()
+        .map(|line| line.row)
+        .collect()
 }
 
 /// Parse raw winget table output straight into packages.
@@ -249,7 +318,56 @@ pub fn parse_packages(output: &str) -> Vec<Package> {
     rows_to_packages(parse_table(output))
 }
 
-fn rows_to_packages(rows: Vec<Vec<(String, String)>>) -> Vec<Package> {
+/// Parse `winget upgrade`, keeping apart what `upgrade --all` would skip.
+pub fn parse_upgradable(output: &str) -> Vec<Package> {
+    // With nothing else to update, the "explicit" table is the only one, so its
+    // position alone does not identify it.
+    let only_explicit = output
+        .split(['\n', '\r'])
+        .take_while(|l| !l.trim_start().starts_with("Name "))
+        .any(|l| l.contains("explicit targeting"));
+
+    parse_tables(output)
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, lines)| {
+            let rows = lines
+                .into_iter()
+                .filter(is_catalogue_row)
+                .map(|line| line.row)
+                .collect();
+            rows_to_packages(rows).into_iter().map(move |mut pkg| {
+                pkg.requires_explicit_upgrade = only_explicit || index > 0;
+                pkg
+            })
+        })
+        .filter(|p| p.available.is_some())
+        .collect()
+}
+
+/// False for the sentences winget prints around its upgrade tables ("2 package(s)
+/// have pins that prevent…"), which get sliced into columns like any other line.
+/// These ids are fed back to `winget upgrade`, so a slice of prose must not pass.
+///
+/// A catalogue id has no spaces. That is not enough alone, because in a narrow
+/// table a single word can fill the id column by chance, hence `fits`. Source
+/// names may contain spaces: people name their own sources.
+///
+/// Only for this list, where a wrong row leads to a command. In the others,
+/// hiding a real package over a width disagreement would be the worse mistake.
+fn is_catalogue_row(line: &ParsedLine) -> bool {
+    line.fits
+        && line
+            .row
+            .iter()
+            .all(|(column, value)| match column.as_str() {
+                "Id" => !value.is_empty() && !value.contains(char::is_whitespace),
+                "Source" => !value.is_empty(),
+                _ => true,
+            })
+}
+
+fn rows_to_packages(rows: Vec<Row>) -> Vec<Package> {
     rows.into_iter()
         .filter_map(|row| {
             let mut pkg = Package {
@@ -259,6 +377,7 @@ fn rows_to_packages(rows: Vec<Vec<(String, String)>>) -> Vec<Package> {
                 available: None,
                 source: None,
                 matched_on: None,
+                requires_explicit_upgrade: false,
             };
             for (k, v) in row {
                 match k.as_str() {
@@ -431,37 +550,78 @@ impl SearchCache {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
+struct Operations {
+    pids: HashMap<String, u32>,
+    /// Operations being killed at the user's request, so that how they end is
+    /// reported as a cancellation and not as a failure.
+    cancelling: HashSet<String>,
+    /// Set once the app is on its way out. The frontend queue reacts to a killed
+    /// operation by starting the next one, which would outlive the window.
+    closed: bool,
+}
+
+#[derive(Default)]
 pub struct OpRegistry {
-    pids: Mutex<HashMap<String, u32>>,
+    ops: Mutex<Operations>,
 }
 
 impl OpRegistry {
-    pub fn register(&self, op_id: &str, pid: u32) {
-        if let Ok(mut pids) = self.pids.lock() {
-            pids.insert(op_id.to_string(), pid);
+    /// Track a running operation. Returns `false` when the app is closing, in
+    /// which case nothing was recorded and the caller must stop the process.
+    pub fn register(&self, op_id: &str, pid: u32) -> bool {
+        match self.ops.lock() {
+            Ok(mut ops) if !ops.closed => {
+                ops.pids.insert(op_id.to_string(), pid);
+                true
+            }
+            _ => false,
         }
     }
 
-    pub fn unregister(&self, op_id: &str) {
-        if let Ok(mut pids) = self.pids.lock() {
-            pids.remove(op_id);
+    /// Forget an operation that has ended. True when it was stopped on purpose,
+    /// by the user or because the app is closing.
+    fn finish(&self, op_id: &str) -> bool {
+        match self.ops.lock() {
+            Ok(mut ops) => {
+                ops.pids.remove(op_id);
+                ops.cancelling.remove(op_id) || ops.closed
+            }
+            Err(_) => false,
         }
     }
 
-    pub fn is_running(&self, op_id: &str) -> bool {
-        self.pids
-            .lock()
-            .map(|p| p.contains_key(op_id))
-            .unwrap_or(false)
+    #[cfg(test)]
+    fn is_running(&self, op_id: &str) -> bool {
+        self.ops.lock().unwrap().pids.contains_key(op_id)
     }
 
-    fn take(&self, op_id: &str) -> Option<u32> {
-        self.pids.lock().ok()?.remove(op_id)
+    fn is_closed(&self) -> bool {
+        self.ops.lock().map(|ops| ops.closed).unwrap_or(true)
     }
 
-    fn drain(&self) -> Vec<u32> {
-        match self.pids.lock() {
-            Ok(mut map) => map.drain().map(|(_, pid)| pid).collect(),
+    /// Mark a running operation as being cancelled and return its pid. The pid
+    /// stays registered: if the kill fails, the user can try again and closing
+    /// the window can still reach it.
+    fn begin_cancel(&self, op_id: &str) -> Option<u32> {
+        let mut ops = self.ops.lock().ok()?;
+        let pid = *ops.pids.get(op_id)?;
+        ops.cancelling.insert(op_id.to_string());
+        Some(pid)
+    }
+
+    fn abort_cancel(&self, op_id: &str) {
+        if let Ok(mut ops) = self.ops.lock() {
+            ops.cancelling.remove(op_id);
+        }
+    }
+
+    /// Refuse new operations and hand over the ones still running.
+    fn close(&self) -> Vec<u32> {
+        match self.ops.lock() {
+            Ok(mut ops) => {
+                ops.closed = true;
+                ops.pids.drain().map(|(_, pid)| pid).collect()
+            }
             Err(_) => Vec::new(),
         }
     }
@@ -471,33 +631,42 @@ impl OpRegistry {
     ///
     /// Async because `taskkill` can take a moment and this is invoked from a
     /// Tauri command — a blocking wait there would freeze the window.
+    ///
+    /// False when there was nothing to stop or Windows refused, which it does
+    /// for an installer that was elevated while Wingman is not.
     pub async fn cancel(&self, op_id: &str) -> bool {
-        match self.take(op_id) {
-            Some(pid) => kill_tree(pid).await,
-            None => false,
+        // Marked before the kill: winget can be gone before taskkill returns.
+        let Some(pid) = self.begin_cancel(op_id) else {
+            return false;
+        };
+        let stopped = kill_tree(pid).await;
+        if !stopped {
+            self.abort_cancel(op_id);
         }
+        stopped
     }
 
-    /// Used when the window closes so installs do not keep running invisibly.
-    ///
-    /// Tauri's window-event callback is synchronous, so shutdown currently
-    /// takes `cancel_all_blocking`; this stays for callers that do have a
-    /// runtime to await on.
-    #[allow(dead_code)]
+    /// Stop everything because the app is about to exit, so installs do not keep
+    /// running with nobody watching them.
     pub async fn cancel_all(&self) {
-        for pid in self.drain() {
+        for pid in self.close() {
             kill_tree(pid).await;
         }
     }
 
-    /// Blocking variant for shutdown paths that cannot await.
+    /// Same, for Tauri's window-event callback, which is synchronous.
     pub fn cancel_all_blocking(&self) {
-        for pid in self.drain() {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
+        for pid in self.close() {
+            let mut cmd = std::process::Command::new("taskkill");
+            cmd.args(["/F", "/T", "/PID", &pid.to_string()])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let _ = cmd.status();
         }
     }
 }
@@ -508,7 +677,7 @@ async fn kill_tree(pid: u32) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     match cmd.status().await {
         Ok(status) => status.success(),
@@ -529,17 +698,16 @@ fn base_command() -> Command {
     let mut cmd = Command::new("winget");
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
-    {
-        // CREATE_NO_WINDOW: keep console flashes from appearing behind the UI.
-        cmd.creation_flags(0x0800_0000);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
 /// Run a read-only winget command to completion, with a timeout.
 async fn run_capture(args: &[&str], timeout_secs: u64) -> Result<String, WingetError> {
     let mut cmd = base_command();
-    cmd.args(args);
+    // Without this a query that timed out keeps running next to its own retry.
+    // Not in `base_command`: a mutating operation needs its whole tree killed.
+    cmd.args(args).kill_on_drop(true);
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
@@ -657,10 +825,7 @@ pub async fn list_upgradable() -> Result<Vec<Package>, WingetError> {
         LIST_TIMEOUT_SECS,
     )
     .await?;
-    Ok(rows_to_packages(parse_table(&out))
-        .into_iter()
-        .filter(|p| p.available.is_some())
-        .collect())
+    Ok(parse_upgradable(&out))
 }
 
 pub async fn show(id: &str) -> Result<PackageDetails, WingetError> {
@@ -731,11 +896,52 @@ pub fn action_args<'a>(action: &'a str, id: &'a str, version: Option<&'a str>) -
         // uninstall rejects --accept-package-agreements
         args.retain(|a| *a != "--accept-package-agreements");
     }
+    if action == "upgrade" {
+        // `list_upgradable` offers packages whose installed version winget
+        // cannot read; without this flag winget refuses to update them.
+        args.push("--include-unknown");
+    }
     if let Some(v) = version {
         args.push("--version");
         args.push(v);
     }
     args
+}
+
+/// Send a child's output line by line until it closes the stream.
+///
+/// Decoding is lossy on purpose. `AsyncBufReadExt::lines` returns an error at the
+/// first byte that is not UTF-8 — installers print in the system code page — and
+/// stopping there would lose the rest of the log and close the pipe the
+/// installer is still writing to.
+async fn forward_lines(
+    stream: impl AsyncRead + Unpin,
+    is_stderr: bool,
+    tx: mpsc::UnboundedSender<(String, bool)>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read winget output");
+                break;
+            }
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        if tx.send((line, is_stderr)).is_err() {
+            break;
+        }
+    }
 }
 
 /// Run a mutating winget operation, streaming both stdout and stderr.
@@ -747,12 +953,18 @@ pub async fn run_action(
     args: Vec<&str>,
     mut on_line: impl FnMut(ProgressLine) + Send,
 ) -> Result<(), WingetError> {
+    if registry.is_closed() {
+        return Err(WingetError::Cancelled);
+    }
     let mut cmd = base_command();
     cmd.args(&args);
     let mut child = cmd.spawn()?;
 
     if let Some(pid) = child.id() {
-        registry.register(op_id, pid);
+        if !registry.register(op_id, pid) {
+            kill_tree(pid).await;
+            return Err(WingetError::Cancelled);
+        }
     }
 
     let stdout = child
@@ -767,31 +979,15 @@ pub async fn run_action(
     // Both streams feed one channel so ordering stays roughly chronological and
     // a chatty stderr cannot deadlock a full stdout pipe.
     let (tx, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
-    let tx_err = tx.clone();
-
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if tx.send((line, false)).is_err() {
-                break;
-            }
-        }
-    });
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if tx_err.send((line, true)).is_err() {
-                break;
-            }
-        }
-    });
+    tokio::spawn(forward_lines(stdout, false, tx.clone()));
+    tokio::spawn(forward_lines(stderr, true, tx));
 
     let mut stderr_buf = String::new();
+    let mut stdout_tail: VecDeque<String> = VecDeque::with_capacity(FAILURE_TAIL_LINES);
     let mut timed_out = false;
     loop {
-        // Bound the wait between lines, not the whole operation: a large
-        // install is legitimately slow, but one that has gone completely silent
-        // for half an hour is wedged and would otherwise pin the row forever.
+        // Bound the wait between lines, not the whole operation, so something
+        // that never ends does not hold the queue forever.
         let next =
             tokio::time::timeout(Duration::from_secs(ACTION_IDLE_TIMEOUT_SECS), rx.recv()).await;
         let (line, is_stderr) = match next {
@@ -800,7 +996,7 @@ pub async fn run_action(
             Err(_) => {
                 tracing::error!(op_id, "operation produced no output; killing it");
                 timed_out = true;
-                if let Some(pid) = registry.take(op_id) {
+                if let Some(pid) = child.id() {
                     kill_tree(pid).await;
                 }
                 break;
@@ -823,6 +1019,12 @@ pub async fn run_action(
                 }
                 continue;
             }
+            if !is_stderr {
+                if stdout_tail.len() == FAILURE_TAIL_LINES {
+                    stdout_tail.pop_front();
+                }
+                stdout_tail.push_back(chunk.trim().to_string());
+            }
             on_line(ProgressLine {
                 line: chunk.trim_end().to_string(),
                 percent: parse_progress(chunk),
@@ -832,10 +1034,7 @@ pub async fn run_action(
     }
 
     let status = child.wait().await?;
-    // `cancel` removes the pid before killing, so a missing entry means either
-    // the user cancelled or the idle watchdog fired.
-    let was_cancelled = !registry.is_running(op_id);
-    registry.unregister(op_id);
+    let was_cancelled = registry.finish(op_id);
 
     if timed_out {
         return Err(WingetError::Timeout(ACTION_IDLE_TIMEOUT_SECS));
@@ -844,7 +1043,16 @@ pub async fn run_action(
         if was_cancelled {
             return Err(WingetError::Cancelled);
         }
-        return Err(WingetError::from_exit(status.code(), &stderr_buf));
+        let mut error = WingetError::from_exit(status.code(), &stderr_buf);
+        // winget explains most failures on stdout. That text only fills in the
+        // message: classifying by it would misfire, because a normal run can
+        // mention "administrator" too.
+        if let WingetError::CommandFailed { message, .. } = &mut error {
+            if message.is_empty() {
+                *message = Vec::from(stdout_tail).join("\n");
+            }
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -963,6 +1171,14 @@ Some Local    Local.Thing     1.0.0
     }
 
     #[test]
+    fn upgrade_args_cover_packages_of_unknown_version() {
+        let args = action_args("upgrade", "Foo.Bar", None);
+        assert!(args.contains(&"--include-unknown"));
+        assert!(!args.contains(&"--all"));
+        assert!(!action_args("install", "Foo.Bar", None).contains(&"--include-unknown"));
+    }
+
+    #[test]
     fn install_args_can_pin_a_version() {
         let args = action_args("install", "Foo.Bar", Some("1.2.3"));
         assert!(args.windows(2).any(|w| w == ["--version", "1.2.3"]));
@@ -994,6 +1210,7 @@ License: MIT
             available: None,
             source: None,
             matched_on: None,
+            requires_explicit_upgrade: false,
         };
         cache.put("q".into(), vec![pkg.clone()]);
         assert_eq!(cache.get("q"), Some(vec![pkg]));
@@ -1061,29 +1278,182 @@ Pagina inicial: https://7-zip.org/download.html
         registry.register("op", 4242);
         assert!(registry.is_running("op"));
 
-        assert_eq!(registry.take("op"), Some(4242));
+        assert!(!registry.finish("op"), "it ended by itself");
         assert!(!registry.is_running("op"));
-        assert_eq!(registry.take("op"), None);
     }
 
     #[test]
-    fn registry_drains_every_pid_once() {
+    fn a_cancelled_operation_is_told_apart_from_a_failed_one() {
+        let registry = OpRegistry::default();
+        registry.register("op", 7);
+        assert_eq!(registry.begin_cancel("op"), Some(7));
+        assert!(registry.is_running("op"), "still reachable until it ends");
+        assert!(registry.finish("op"));
+
+        // The mark must not leak into the next operation on the same package.
+        registry.register("op", 8);
+        assert!(!registry.finish("op"));
+        assert_eq!(registry.begin_cancel("op"), None);
+    }
+
+    #[test]
+    fn a_kill_that_failed_does_not_disguise_a_later_failure() {
+        let registry = OpRegistry::default();
+        registry.register("op", 7);
+        registry.begin_cancel("op");
+        registry.abort_cancel("op");
+
+        assert_eq!(registry.begin_cancel("op"), Some(7), "can be tried again");
+        registry.abort_cancel("op");
+        assert!(!registry.finish("op"));
+    }
+
+    #[test]
+    fn closing_the_registry_drains_every_pid_once() {
         let registry = OpRegistry::default();
         registry.register("a", 1);
         registry.register("b", 2);
 
-        let mut drained = registry.drain();
+        let mut drained = registry.close();
         drained.sort_unstable();
         assert_eq!(drained, vec![1, 2]);
-        assert!(registry.drain().is_empty());
+        assert!(registry.close().is_empty());
+    }
+
+    /// Killing an operation makes the frontend start the next queued one. Once
+    /// the window is closing, that one must not get to run.
+    #[tokio::test]
+    async fn a_closed_registry_refuses_new_operations() {
+        let registry = OpRegistry::default();
+        registry.close();
+        assert!(!registry.register("late", 9));
+        assert!(!registry.is_running("late"));
+
+        let result = run_action(&registry, "late", vec!["--version"], |_| {}).await;
+        assert!(matches!(result, Err(WingetError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn forwards_lines_that_are_not_utf8() {
+        // "Instalação" in the Windows-1252 code page, between two plain lines.
+        let raw: &[u8] = b"first\r\nInstala\xE7\xE3o\nlast";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        forward_lines(raw, true, tx).await;
+
+        let mut lines = Vec::new();
+        while let Some((line, is_stderr)) = rx.recv().await {
+            assert!(is_stderr);
+            lines.push(line);
+        }
+        assert_eq!(lines, ["first", "Instala\u{FFFD}\u{FFFD}o", "last"]);
+    }
+
+    /// Layout of `winget upgrade` when some packages must be named explicitly.
+    /// The second table is narrower than the first.
+    const TWO_TABLES: &str = "\
+Name                 Id                          Version   Available  Source
+----------------------------------------------------------------------------
+Visual Studio Code   Microsoft.VisualStudioCode  1.85.0    1.86.0     winget
+1 upgrades available.
+
+The following packages have an upgrade available, but require explicit targeting for upgrade:
+Name     Id               Version  Available  Source
+----------------------------------------------------
+Discord  Discord.Discord  1.0.9    1.0.10     winget
+2 package(s) have pins that prevent upgrade. Use the 'winget pin' command to view and edit pins.
+";
+
+    #[test]
+    fn upgrades_that_need_naming_are_read_and_flagged() {
+        let found: Vec<_> = parse_upgradable(TWO_TABLES)
+            .into_iter()
+            .map(|p| (p.id, p.available, p.requires_explicit_upgrade))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "Microsoft.VisualStudioCode".to_string(),
+                    Some("1.86.0".to_string()),
+                    false
+                ),
+                (
+                    "Discord.Discord".to_string(),
+                    Some("1.0.10".to_string()),
+                    true
+                ),
+            ]
+        );
+    }
+
+    /// Columns this narrow leave single words in the id column: "ollowing" from
+    /// the first sentence and "kage(s)" from the last.
+    #[test]
+    fn sentences_around_a_narrow_table_are_not_packages() {
+        let out = "\
+Name Id      Version Available Source
+-------------------------------------
+Git  Git.Git 2.50.0  2.51.0    winget
+1 upgrades available.
+
+The following packages have an upgrade available, but require explicit targeting for upgrade:
+Name     Id               Version  Available  Source
+----------------------------------------------------
+Discord  Discord.Discord  1.0.9    1.0.10     winget
+1 package(s) have pins that prevent upgrade. Use the 'winget pin' command to view and edit pins.
+";
+        let ids: Vec<_> = parse_upgradable(out).into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["Git.Git", "Discord.Discord"]);
     }
 
     #[test]
-    fn registry_unregister_is_idempotent() {
+    fn updates_from_a_source_with_spaces_in_its_name_are_kept() {
+        let out = "\
+Name     Id          Version Available Source
+----------------------------------------------------
+微信     Foo.WeChat  1.0     2.0       Contoso Apps
+Git      Git.Git     2.50.0  2.51.0    winget
+";
+        let found: Vec<_> = parse_upgradable(out)
+            .into_iter()
+            .map(|p| (p.id, p.source.unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Foo.WeChat".to_string(), "Contoso Apps".to_string()),
+                ("Git.Git".to_string(), "winget".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_explicit_table_is_still_flagged() {
+        let start = TWO_TABLES.find("The following").unwrap();
+        let found = parse_upgradable(&TWO_TABLES[start..]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "Discord.Discord");
+        assert!(found[0].requires_explicit_upgrade);
+    }
+
+    #[test]
+    fn a_package_called_name_does_not_start_a_new_table() {
+        let out = "\
+Name          Id           Version  Source
+------------------------------------------
+Name Identity Foo.Identity 1.0      winget
+7-Zip         7zip.7zip    23.01    winget
+";
+        let ids: Vec<_> = parse_packages(out).into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["Foo.Identity", "7zip.7zip"]);
+    }
+
+    #[test]
+    fn finishing_twice_is_harmless() {
         let registry = OpRegistry::default();
         registry.register("op", 7);
-        registry.unregister("op");
-        registry.unregister("op");
+        registry.finish("op");
+        registry.finish("op");
         assert!(!registry.is_running("op"));
     }
 

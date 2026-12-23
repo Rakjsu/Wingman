@@ -2,17 +2,36 @@ use serde::Serialize;
 use thiserror::Error;
 
 /// Exit codes emitted by winget that we can act on.
-/// Reference: APPINSTALLER_CLI_ERROR_* in the winget source.
+///
+/// Never add one from memory: `winget error <code>` prints the symbol winget
+/// itself assigns to a code, and the `exit_codes_match_winget` integration test
+/// checks every entry of `SYMBOLS` against it.
 pub mod exit_code {
-    pub const NO_APPLICABLE_INSTALLER: i32 = 0x8A15002Bu32 as i32;
+    pub const DOWNLOAD_FAILED: i32 = 0x8A150008u32 as i32;
+    pub const NO_APPLICABLE_INSTALLER: i32 = 0x8A150010u32 as i32;
+    pub const INSTALLER_HASH_MISMATCH: i32 = 0x8A150011u32 as i32;
     pub const NO_PACKAGES_FOUND: i32 = 0x8A150014u32 as i32;
     pub const ADMIN_REQUIRED: i32 = 0x8A150019u32 as i32;
-    pub const SOURCE_IN_USE: i32 = 0x8A150049u32 as i32;
-    pub const INSTALL_ALREADY_RUNNING: i32 = 0x8A150034u32 as i32;
-    pub const DOWNLOAD_FAILED: i32 = 0x8A150044u32 as i32;
-    pub const INSTALLER_HASH_MISMATCH: i32 = 0x8A150011u32 as i32;
-    pub const UPDATE_NOT_APPLICABLE: i32 = 0x8A150039u32 as i32;
-    pub const CANCELLED: i32 = 0x8A150023u32 as i32;
+    pub const UPDATE_NOT_APPLICABLE: i32 = 0x8A15002Bu32 as i32;
+    pub const UPGRADE_VERSION_NOT_NEWER: i32 = 0x8A15004Fu32 as i32;
+    pub const INSTALL_IN_PROGRESS: i32 = 0x8A150102u32 as i32;
+    pub const NO_NETWORK: i32 = 0x8A150107u32 as i32;
+    pub const CANCELLED_BY_USER: i32 = 0x8A15010Cu32 as i32;
+
+    /// winget's own name for each code, without the `APPINSTALLER_CLI_ERROR_`
+    /// prefix.
+    pub const SYMBOLS: &[(i32, &str)] = &[
+        (DOWNLOAD_FAILED, "DOWNLOAD_FAILED"),
+        (NO_APPLICABLE_INSTALLER, "NO_APPLICABLE_INSTALLER"),
+        (INSTALLER_HASH_MISMATCH, "INSTALLER_HASH_MISMATCH"),
+        (NO_PACKAGES_FOUND, "NO_APPLICATIONS_FOUND"),
+        (ADMIN_REQUIRED, "COMMAND_REQUIRES_ADMIN"),
+        (UPDATE_NOT_APPLICABLE, "UPDATE_NOT_APPLICABLE"),
+        (UPGRADE_VERSION_NOT_NEWER, "UPGRADE_VERSION_NOT_NEWER"),
+        (INSTALL_IN_PROGRESS, "INSTALL_INSTALL_IN_PROGRESS"),
+        (NO_NETWORK, "INSTALL_NO_NETWORK"),
+        (CANCELLED_BY_USER, "INSTALL_CANCELLED_BY_USER"),
+    ];
 }
 
 /// Actionable error surface. Each variant maps to a distinct UI affordance,
@@ -84,14 +103,16 @@ impl WingetError {
         match code {
             Some(exit_code::ADMIN_REQUIRED) => WingetError::NeedsElevation,
             Some(exit_code::NO_PACKAGES_FOUND) => WingetError::NotFound,
-            Some(exit_code::SOURCE_IN_USE) | Some(exit_code::INSTALL_ALREADY_RUNNING) => {
-                WingetError::SourceBusy
+            Some(exit_code::INSTALL_IN_PROGRESS) => WingetError::SourceBusy,
+            Some(exit_code::DOWNLOAD_FAILED) | Some(exit_code::NO_NETWORK) => {
+                WingetError::Network(stderr.trim().to_string())
             }
-            Some(exit_code::DOWNLOAD_FAILED) => WingetError::Network(stderr.trim().to_string()),
             Some(exit_code::INSTALLER_HASH_MISMATCH) => WingetError::HashMismatch,
             Some(exit_code::NO_APPLICABLE_INSTALLER) => WingetError::NoApplicableInstaller,
-            Some(exit_code::UPDATE_NOT_APPLICABLE) => WingetError::NoUpdateAvailable,
-            Some(exit_code::CANCELLED) => WingetError::Cancelled,
+            Some(exit_code::UPDATE_NOT_APPLICABLE) | Some(exit_code::UPGRADE_VERSION_NOT_NEWER) => {
+                WingetError::NoUpdateAvailable
+            }
+            Some(exit_code::CANCELLED_BY_USER) => WingetError::Cancelled,
             other => {
                 // Exit codes are not always populated (or are generic), so fall
                 // back to sniffing the message for the cases users hit most.
@@ -138,6 +159,36 @@ mod tests {
         assert!(matches!(
             WingetError::from_exit(Some(exit_code::ADMIN_REQUIRED), ""),
             WingetError::NeedsElevation
+        ));
+    }
+
+    /// Written with literal codes on purpose: going through the constants would
+    /// pass even if a constant held the wrong number.
+    #[test]
+    fn maps_literal_exit_codes() {
+        let kind = |code: u32| WingetError::from_exit(Some(code as i32), "");
+        assert!(matches!(kind(0x8A150008), WingetError::Network(_)));
+        assert!(matches!(
+            kind(0x8A150010),
+            WingetError::NoApplicableInstaller
+        ));
+        assert!(matches!(kind(0x8A150011), WingetError::HashMismatch));
+        assert!(matches!(kind(0x8A150014), WingetError::NotFound));
+        assert!(matches!(kind(0x8A150019), WingetError::NeedsElevation));
+        assert!(matches!(kind(0x8A15002B), WingetError::NoUpdateAvailable));
+        assert!(matches!(kind(0x8A15004F), WingetError::NoUpdateAvailable));
+        assert!(matches!(kind(0x8A150102), WingetError::SourceBusy));
+        assert!(matches!(kind(0x8A150107), WingetError::Network(_)));
+        assert!(matches!(kind(0x8A15010C), WingetError::Cancelled));
+    }
+
+    /// 0x8A150049 is "MSI install failed". It used to be read as "winget is
+    /// busy", which told people to wait for something that would never finish.
+    #[test]
+    fn a_failed_msi_is_not_reported_as_busy() {
+        assert!(matches!(
+            WingetError::from_exit(Some(0x8A150049u32 as i32), ""),
+            WingetError::CommandFailed { .. }
         ));
     }
 

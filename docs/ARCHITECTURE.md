@@ -98,31 +98,75 @@ run_action
   ├── stdout reader ─┐
   │                  ├─→ mpsc channel ─→ progress callback ─→ emit("winget-progress")
   ├── stderr reader ─┘
-  ├── idle watchdog: 30 minutes with no output at all → kill
+  ├── idle watchdog: 4 hours with no output at all → kill
   └── wait() → exit code → typed error or Ok
 ```
 
 Both streams feed one channel so ordering stays roughly chronological and a
 chatty stderr cannot deadlock a full stdout pipe.
 
+The watchdog is that patient because silence means nothing. Since 1.29 winget
+prints no progress at all when its output is a pipe, so a long download is quiet
+from "Downloading…" to the end. For the same reason the row shows a percentage
+only with older versions; with current ones the bar is indeterminate.
+
 ### Cancellation
 
-`OpRegistry` maps operation ids to process ids. Cancelling removes the entry and
+`OpRegistry` maps operation ids to process ids. Cancelling marks the entry and
 runs `taskkill /F /T`, killing the _tree_ — winget launches the real installer as
 a child, so killing winget alone leaves the installer running. The same registry
 is drained when the window closes, for the same reason.
 
+The entry stays until the operation ends. If Windows refuses the kill, which it
+does for an elevated installer when Wingman is not elevated, the mark is taken
+back: the user is told, can try again, and a later failure is not mistaken for a
+cancellation.
+
+Draining also _closes_ the registry. The frontend reacts to a killed operation by
+starting the next one in its queue, so without that step closing the window
+would launch an installer nobody is watching.
+
 `cancel` is an `async` command deliberately: synchronous Tauri commands run on
 the main thread, and a blocking `taskkill` there freezes the window.
 
+### How an operation reports back
+
+`winget-done` is the only report of how an operation ended. The promise returned
+by `invoke("install", …)` rejects only when the operation never started, such as
+an invalid identifier. Reporting through both showed every failure twice.
+
 ### One at a time
 
-winget takes an exclusive lock on its package source. Two operations at once make
-each other fail with `0x8A150049`. The frontend's `useOperationQueue` serialises
+Windows Installer refuses to run two MSIs at once, and winget reports the second
+as `0x8A150102`. The frontend's `useOperationQueue` therefore serialises
 everything the user starts; the backend's `run_capture_retrying` adds backoff for
-the case where something _outside_ Wingman holds the lock.
+reads that fail because something _outside_ Wingman is in the way.
 
-This is also why `cargo test --test integration` needs `--test-threads=1`.
+### Update all
+
+"Update all" queues one `winget upgrade --id …` per package. `upgrade --all`
+would be a single command, but it knows nothing about Wingman's pins and would
+update the packages the user asked to skip.
+
+winget has skips of its own: a manifest can ask to be updated only by name.
+`winget upgrade` prints those in a second table, with different column widths, so
+`parse_tables` re-reads the boundaries at every header and `parse_upgradable`
+flags them. They stay in the list, but "Update all" leaves them alone.
+
+### Restarting as administrator
+
+`elevation.rs` starts an elevated copy through `ShellExecuteEx` and exits. The
+copy receives `--wait-for-pid=<old pid>` and waits for that process to end before
+doing anything else. Without the wait, the single-instance plugin would see the
+old copy, focus it and quit — right before the old copy exits too.
+
+The opposite case needs help as well. A normal launch cannot open the mutex of an
+elevated copy, and the plugin reads that refusal as "nobody is running".
+`defer_to_elevated_instance` checks for exactly that refusal, brings the elevated
+window forward and exits.
+
+An operation may be running when the dialog appears, because the queue moves on
+as soon as one fails. The dialog names it and says it will be interrupted.
 
 ## Deep-clean uninstall
 
@@ -177,19 +221,24 @@ is refused at the last line of defense.
 
 `error.rs` maps winget's exit codes onto variants that imply an action:
 
-| Exit code    | Variant          | What the UI does                    |
-| ------------ | ---------------- | ----------------------------------- |
-| `0x8A150019` | `NeedsElevation` | offers to relaunch as admin         |
-| `0x8A150014` | `NotFound`       | shows an empty result, not an error |
-| `0x8A150049` | `SourceBusy`     | retries, then suggests waiting      |
-| `0x8A150011` | `HashMismatch`   | reports that nothing was run        |
-| `0x8A150023` | `Cancelled`      | a quiet toast                       |
+| Exit code    | Variant             | What the UI does                    |
+| ------------ | ------------------- | ----------------------------------- |
+| `0x8A150019` | `NeedsElevation`    | offers to relaunch as admin         |
+| `0x8A150014` | `NotFound`          | shows an empty result, not an error |
+| `0x8A150102` | `SourceBusy`        | suggests waiting                    |
+| `0x8A150011` | `HashMismatch`      | reports that nothing was run        |
+| `0x8A15002B` | `NoUpdateAvailable` | says there is nothing newer         |
+| `0x8A15010C` | `Cancelled`         | a quiet toast                       |
+
+Do not add a code from memory. `winget error <code>` prints the name winget gives
+it, and the `exit_codes_match_winget` integration test checks the whole list that
+way.
 
 Exit codes are not always populated, so the mapper also sniffs stderr for the
-cases users actually hit. The enum is serialised with
-`#[serde(tag = "kind", content = "detail")]`, and `lib/types.ts` mirrors it —
-keeping the two in step is manual, and the type checker catches drift at the use
-sites.
+cases users actually hit. Anything unrecognised becomes `CommandFailed`, carrying
+the last lines winget printed. The enum is serialised with
+`#[serde(tag = "kind", content = "detail")]`, and `lib/types.ts` mirrors it; a
+test reads `error.rs` and fails when the two have different variants.
 
 ## Frontend notes
 
@@ -198,9 +247,12 @@ _after_ the effect's cleanup runs under StrictMode. Without it the first
 subscription leaks and every event arrives twice — which is exactly the duplicate
 log bug that shipped in the MVP. There is a regression test.
 
-**Identity discipline.** `useStringSet` memoises its `Set`. Rebuilding it each
-render gives it a new identity, which cascades into new `rowState` callbacks and
-quietly defeats the `memo` on every row.
+**Identity discipline.** `PackageRow` is memoised, and anything unstable in its
+props quietly defeats that. Its `state` is rebuilt for every row on every render,
+so the comparison looks at the fields rather than the object. Handlers have to be
+stable: `useOperationQueue` returns functions that never change, and
+`handleCancel` reads progress through a ref. A test counts row renders during a
+progress tick.
 
 **Virtualisation.** Lists over 40 rows render through `@tanstack/react-virtual`.
 Because only a slice is in the DOM, the wrapper elements carry `aria-posinset`
@@ -221,23 +273,24 @@ the language between cases.
   unavoidable: React and the virtualiser set element styles through the `style`
   attribute. `connect-src` allows only Tauri's own IPC origin, so the interface
   cannot reach the network at all.
-- **Capabilities are enumerated.** `capabilities/default.json` lists individual
-  permissions rather than whole plugins.
-- **No inline shell.** `relaunch_elevated` binds the executable path as a
-  PowerShell _argument_ rather than interpolating it into the script body.
-- **Only http(s) links open.** `open_url` refuses every other scheme.
+- **Capabilities are enumerated.** `capabilities/default.json` lists the dialog
+  permissions one by one. Core and notifications use their default sets.
+- **No shell at all.** `relaunch_elevated` calls `ShellExecuteEx` with the
+  executable path, so there is no command line to interpolate it into.
+- **Only http(s) links open.** `open_url` refuses every other scheme, and the
+  window has no permission to call the opener plugin around it.
 
 ## Testing
 
-| Layer                    | Where                                                  | Runs in CI                     |
-| ------------------------ | ------------------------------------------------------ | ------------------------------ |
-| Parser, registry, errors | `src-tauri/src/**` unit tests                          | yes                            |
-| Property tests           | `proptest` in `winget.rs`                              | yes                            |
-| Live winget              | `src-tauri/tests/integration.rs`                       | no — `#[ignore]`, needs winget |
-| Components               | `src/**/*.test.tsx`                                    | yes                            |
-| Whole app                | `src/App.test.tsx`                                     | yes                            |
-| Accessibility            | `src/a11y.test.tsx` via `axe-core`                     | yes                            |
-| Translations             | `src/i18n.test.ts` — key parity, placeholders, plurals | yes                            |
+| Layer                    | Where                                                  | Runs in CI                                             |
+| ------------------------ | ------------------------------------------------------ | ------------------------------------------------------ |
+| Parser, registry, errors | `src-tauri/src/**` unit tests                          | yes                                                    |
+| Property tests           | `proptest` in `winget.rs`                              | yes                                                    |
+| Live winget              | `src-tauri/tests/integration.rs`                       | yes, non-blocking; `#[ignore]` elsewhere, needs winget |
+| Components               | `src/**/*.test.tsx`                                    | yes                                                    |
+| Whole app                | `src/App.test.tsx`                                     | yes                                                    |
+| Accessibility            | `src/a11y.test.tsx` via `axe-core`                     | yes                                                    |
+| Translations             | `src/i18n.test.ts` — key parity, placeholders, plurals | yes                                                    |
 
 Coverage thresholds are a ratchet set just under current numbers: they exist to
 stop coverage sliding backwards, not to describe a goal.

@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+    # The bundle job below only runs for these.
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -54,6 +56,8 @@ jobs:
   backend:
     name: Backend
     runs-on: windows-latest
+    # A test that opens a window would otherwise wait for a click for hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
